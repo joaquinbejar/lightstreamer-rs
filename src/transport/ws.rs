@@ -34,8 +34,11 @@
 //! counts. Connection targets are passed through [`redact`] first, so
 //! userinfo in a configured address cannot reach a log line either.
 
+use std::time::Duration;
+
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{
@@ -57,6 +60,15 @@ use crate::protocol::request::{TlcpRequest as _, WsOk, encode_ws_batch};
 /// The path of the WebSocket endpoint on a Lightstreamer server
 /// [`docs/spec/01-foundations.md` §6.2.1; `docs/spec/03-requests.md` §1.2].
 const STREAM_PATH: &str = "/lightstreamer";
+
+/// Maximum time a single WebSocket write may wait under TCP backpressure
+/// before the socket is retired and the send reported as uncertain
+/// [`docs/spec/02-session-lifecycle.md` §§8.1, 8.4].
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time the WebSocket closing handshake may wait before the socket is
+/// dropped unconditionally.
+const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The value of the `Sec-WebSocket-Protocol` header the handshake must carry
 /// [`docs/spec/01-foundations.md` §6.2.1; `docs/spec/03-requests.md` §1.2].
@@ -270,6 +282,12 @@ pub(crate) struct WsTransport {
     /// establishment of a *new* socket
     /// [`docs/spec/02-session-lifecycle.md` §3.1].
     control_link: Option<String>,
+    /// The control link actually used to open the current WebSocket, tracked
+    /// separately from `address` so that a wildcard `*` control link on a
+    /// rebound stream preserves cluster affinity to this node rather than
+    /// reverting to the initial configured address
+    /// [`docs/spec/02-session-lifecycle.md` §3.1, p. 27].
+    stream_link: Option<String>,
     /// The live socket, absent before the first open and after any close.
     socket: Option<Socket>,
     /// Lines received but not yet yielded.
@@ -277,6 +295,10 @@ pub(crate) struct WsTransport {
     /// A complaint about a line the peer left unterminated, held until every
     /// line that *was* complete has been yielded.
     truncated: Option<TransportError>,
+    /// Per-write ceiling under TCP backpressure.
+    write_timeout: Duration,
+    /// Per-close ceiling for the closing handshake.
+    close_timeout: Duration,
 }
 
 impl WsTransport {
@@ -298,10 +320,20 @@ impl WsTransport {
         Ok(Self {
             address,
             control_link: None,
+            stream_link: None,
             socket: None,
             buffer: LineBuffer::default(),
             truncated: None,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            close_timeout: DEFAULT_CLOSE_TIMEOUT,
         })
+    }
+
+    #[cfg(test)]
+    fn with_timeouts(mut self, write_timeout: Duration, close_timeout: Duration) -> Self {
+        self.write_timeout = write_timeout;
+        self.close_timeout = close_timeout;
+        self
     }
 
     /// Establishes the WebSocket and issues the establishment check.
@@ -315,7 +347,8 @@ impl WsTransport {
     /// wait for `WSOK`: the session request may follow at once, and the `WSOK`
     /// line will still arrive first through [`Transport::next_line`].
     async fn connect(&mut self) -> Result<(), TransportError> {
-        let uri = stream_uri(&self.address, self.control_link.as_deref())?;
+        let used_link = self.control_link.clone();
+        let uri = stream_uri(&self.address, used_link.as_deref())?;
         let target = redact(&uri);
 
         let mut request =
@@ -377,6 +410,7 @@ impl WsTransport {
             }
         }
 
+        self.stream_link = used_link;
         self.socket = Some(socket);
         self.send_message(WsOk::NAME, WsOk::ws_message().to_owned())
             .await
@@ -396,24 +430,45 @@ impl WsTransport {
         message: String,
     ) -> Result<(), TransportError> {
         let bytes = message.len();
-        let socket = self.socket.as_mut().ok_or_else(|| TransportError::Send {
+        // Take ownership of the socket BEFORE awaiting so that if this future
+        // is cancelled mid-write (for example, by the stop lane) or times out
+        // under TCP backpressure, the potentially half-written socket is
+        // retired and never reused [`docs/spec/02-session-lifecycle.md` §§8.1,
+        // 8.4].
+        let mut socket = self.socket.take().ok_or_else(|| TransportError::Send {
             name,
             reason: "no websocket is open".to_owned(),
         })?;
 
-        match socket.send(Message::text(message)).await {
-            Ok(()) => {
+        match timeout(self.write_timeout, socket.send(Message::text(message))).await {
+            Ok(Ok(())) => {
+                self.socket = Some(socket);
                 tracing::trace!(request = name, bytes, "sent TLCP request");
                 Ok(())
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 let reason = error.to_string();
                 if is_fatal(&error) {
-                    // The socket is gone; buffered lines are kept, because
-                    // they were legitimately received before the failure.
-                    self.socket = None;
+                    // Socket dropped; delivery after starting the write is
+                    // uncertain.
+                    Err(TransportError::SendUncertain { name, reason })
+                } else {
+                    self.socket = Some(socket);
+                    Err(TransportError::Send { name, reason })
                 }
-                Err(TransportError::Send { name, reason })
+            }
+            Err(_elapsed) => {
+                // Socket dropped; buffered inbound lines are kept, and the
+                // caller is told delivery is uncertain.
+                tracing::warn!(
+                    request = name,
+                    timeout = ?self.write_timeout,
+                    "websocket write timed out under backpressure; retiring socket"
+                );
+                Err(TransportError::SendUncertain {
+                    name,
+                    reason: format!("websocket write timed out after {:?}", self.write_timeout),
+                })
             }
         }
     }
@@ -437,10 +492,19 @@ impl WsTransport {
     /// Returns the malformed-fragment error, if the peer left a line
     /// unterminated. See [`LineBuffer::discard_partial`].
     async fn acknowledge_peer_close(&mut self) -> Option<TransportError> {
-        if let Some(mut socket) = self.socket.take()
-            && let Err(error) = socket.close(None).await
-        {
-            tracing::debug!(%error, "closing handshake did not complete");
+        if let Some(mut socket) = self.socket.take() {
+            match timeout(self.close_timeout, socket.close(None)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "closing handshake did not complete");
+                }
+                Err(_elapsed) => {
+                    tracing::debug!(
+                        timeout = ?self.close_timeout,
+                        "closing handshake timed out; dropping socket"
+                    );
+                }
+            }
         }
         self.truncated_line()
     }
@@ -483,32 +547,26 @@ impl Transport for WsTransport {
 
     /// Records the control link for the next socket this transport opens.
     ///
-    /// It deliberately has **no effect on control requests**. On WS control
-    /// requests travel on the stream connection
-    /// [`docs/spec/01-foundations.md` §3;
-    /// `docs/spec/02-session-lifecycle.md` §1] and their responses come back on
-    /// it [`docs/spec/01-foundations.md` §5.2], so there is no second endpoint
-    /// to redirect.
-    ///
-    /// It is not a no-op, though. The control link is "the address … to which
-    /// every following session rebind and control request must be sent to,
-    /// **in case this requires the establishment of a new socket (possibly a
-    /// websocket)**" [`docs/spec/02-session-lifecycle.md` §3.1] — so the next
-    /// [`Transport::open_stream`] that has to dial gets it, which is what
-    /// preserves session affinity in a cluster. A rebind that reuses the live
-    /// socket is by definition not establishing one and is unaffected.
-    ///
-    /// `None` and the special value `*` — "the client should send all the
-    /// session rebind and control requests to the same address to which it
-    /// opened this stream connection" (§3.1) — both restore the configured
-    /// address.
+    /// - `Some(host)` (not `*`) redirects the next new socket to `host`
+    ///   [`docs/spec/02-session-lifecycle.md` §3.1, p. 27].
+    /// - `Some("*")` keeps the address to which **this** stream connection was
+    ///   actually opened (`self.stream_link`), preserving cluster affinity even
+    ///   when a rebound stream returns a wildcard [ibid.].
+    /// - `None` (or empty) resets both links back to the originally configured
+    ///   address (used when creating a fresh session).
     fn set_control_link(&mut self, host: Option<&str>) {
-        self.control_link = match host {
-            Some(host) if !host.trim().is_empty() && host.trim() != CONTROL_LINK_SAME => {
-                Some(host.trim().to_owned())
+        match host.map(str::trim) {
+            Some(CONTROL_LINK_SAME) => {
+                self.control_link = self.stream_link.clone();
             }
-            _ => None,
-        };
+            Some(host) if !host.is_empty() => {
+                self.control_link = Some(host.to_owned());
+            }
+            _ => {
+                self.control_link = None;
+                self.stream_link = None;
+            }
+        }
         tracing::debug!(
             control_link = self
                 .control_link
@@ -563,10 +621,19 @@ impl Transport for WsTransport {
 
         let reuse = self.socket.is_some() && matches!(request, StreamOpen::Bind(_));
         if !reuse {
-            if let Some(mut socket) = self.socket.take()
-                && let Err(error) = socket.close(None).await
-            {
-                tracing::debug!(%error, "could not close the previous websocket cleanly");
+            if let Some(mut socket) = self.socket.take() {
+                match timeout(self.close_timeout, socket.close(None)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "could not close the previous websocket cleanly");
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(
+                            timeout = ?self.close_timeout,
+                            "closing the previous websocket timed out; dropping socket"
+                        );
+                    }
+                }
             }
             // Lines belonging to the previous connection must not be read as
             // the new session's.
@@ -686,12 +753,15 @@ impl Transport for WsTransport {
             return Ok(());
         };
         tracing::debug!("closing the TLCP websocket");
-        match socket.close(None).await {
+        match timeout(self.close_timeout, socket.close(None)).await {
             // `poll_close` already reports an already-closed connection as
             // success; anything else means the frame never left.
-            Ok(()) => Ok(()),
-            Err(error) => Err(TransportError::ConnectionLost {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(TransportError::ConnectionLost {
                 reason: error.to_string(),
+            }),
+            Err(_elapsed) => Err(TransportError::ConnectionLost {
+                reason: format!("websocket close timed out after {:?}", self.close_timeout),
             }),
         }
     }
@@ -1244,5 +1314,108 @@ mod tests {
             server.await.unwrap(),
             "control\r\nLS_reqId=1&LS_op=delete&LS_subId=1"
         );
+    }
+
+    // -- Issue #16: wildcard control link preserves cluster affinity ---------
+
+    #[tokio::test]
+    async fn test_ws_wildcard_control_link_preserves_cluster_affinity() {
+        let (listener_b, addr_b) = bind_loopback().await;
+        let server_b = tokio::spawn(async move {
+            let (stream, _) = listener_b.accept().await.unwrap();
+            let mut socket = accept_hdr_async(stream, echo_subprotocol).await.unwrap();
+            let _wsok = socket.next().await.unwrap().unwrap();
+            let _bind = socket.next().await.unwrap().unwrap();
+            while socket.next().await.is_some() {}
+        });
+
+        let mut transport = WsTransport::try_new("ws://127.0.0.1:1").unwrap();
+        // Redirect to node B, dial a new WebSocket to B, then receive `*`.
+        transport.set_control_link(Some(&addr_b.to_string()));
+        transport
+            .open_stream(StreamOpen::Bind(Box::new(
+                crate::protocol::request::BindSession {
+                    session: Some("S1".to_owned()),
+                    recovery_from: None,
+                    content_length: None,
+                    connection: crate::protocol::request::ConnectionMode::Streaming {
+                        keepalive_millis: None,
+                        inactivity_millis: None,
+                        send_sync: None,
+                    },
+                    reduce_head: None,
+                },
+            )))
+            .await
+            .unwrap();
+        transport.set_control_link(Some(CONTROL_LINK_SAME));
+        assert_eq!(
+            transport.control_link.as_deref(),
+            Some(addr_b.to_string().as_str()),
+            "wildcard `*` on a socket dialed to node B must keep affinity to B"
+        );
+        // Explicit `None` resets to the configured address.
+        transport.set_control_link(None);
+        assert_eq!(transport.control_link, None);
+        assert_eq!(transport.stream_link, None);
+        transport.close().await.unwrap();
+        server_b.await.unwrap();
+    }
+
+    // -- Issue #18: bounded WS writes and close under backpressure -----------
+
+    #[tokio::test]
+    async fn test_ws_write_timeout_retires_socket_and_reports_uncertain() {
+        let (listener, address) = bind_loopback().await;
+        // Accept the WebSocket handshake and then intentionally stop reading so
+        // the TCP send buffer fills up and triggers write backpressure.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _socket = accept_hdr_async(stream, echo_subprotocol).await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let mut transport = WsTransport::try_new(format!("ws://{address}"))
+            .unwrap()
+            .with_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+        transport
+            .open_stream(StreamOpen::Create(Box::default()))
+            .await
+            .unwrap();
+
+        // Write large payloads until the kernel send buffer fills and
+        // `write_timeout` triggers.
+        let payload = "x".repeat(256 * 1024);
+        let mut timed_out = false;
+        for _ in 0..128 {
+            match transport
+                .send_control(EncodedRequest {
+                    name: "msg",
+                    path: "/lightstreamer/msg.txt",
+                    parameters: payload.clone(),
+                })
+                .await
+            {
+                Ok(()) => {}
+                Err(TransportError::SendUncertain { name: "msg", .. }) => {
+                    timed_out = true;
+                    break;
+                }
+                Err(other) => panic!("expected SendUncertain, got {other:?}"),
+            }
+        }
+        assert!(
+            timed_out,
+            "backpressured write must time out as SendUncertain"
+        );
+        assert!(
+            transport.socket.is_none(),
+            "socket must be retired after an interrupted/timed-out write"
+        );
+        // Close on an already-retired socket is an immediate no-op.
+        transport.close().await.unwrap();
+        let _ = done_tx.send(());
+        server.await.unwrap();
     }
 }

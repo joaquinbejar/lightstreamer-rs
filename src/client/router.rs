@@ -121,6 +121,13 @@ fn control_failure(outcome: ControlOutcome) -> Option<SessionEvent> {
             tracing::warn!(reason, "a control request never reached the server");
             Some(SessionEvent::RequestNotSent { reason })
         }
+        ControlOutcome::Uncertain { reason } => {
+            tracing::warn!(
+                reason,
+                "a control request outcome is uncertain after writing"
+            );
+            Some(SessionEvent::RequestOutcomeUncertain { reason })
+        }
         ControlOutcome::Accepted => None,
     }
 }
@@ -385,11 +392,14 @@ impl Router {
             // the next bind, so ending the stream here would lose a
             // subscription that is still coming — the opposite of what the
             // report is for. Non-terminal, and the registration stays.
-            (SubscriptionOperation::Subscribe, ControlOutcome::NotSent { reason }) => {
+            (
+                SubscriptionOperation::Subscribe,
+                ControlOutcome::NotSent { reason } | ControlOutcome::Uncertain { reason },
+            ) => {
                 tracing::warn!(
                     key = key.get(),
                     reason,
-                    "subscription request could not be sent; it will be retried at the next bind"
+                    "subscription request could not be confirmed; it will be retried at the next bind"
                 );
                 self.notify(key, SubscriptionEvent::Deferred { reason })
                     .await;
@@ -425,6 +435,16 @@ impl Router {
                              the subscription is unchanged"
                         );
                         self.emit(SessionEvent::RequestNotSent { reason }).await;
+                    }
+                    ControlOutcome::Uncertain { reason } => {
+                        tracing::warn!(
+                            key = key.get(),
+                            ?operation,
+                            reason,
+                            "a subscription request outcome is uncertain"
+                        );
+                        self.emit(SessionEvent::RequestOutcomeUncertain { reason })
+                            .await;
                     }
                 }
             }

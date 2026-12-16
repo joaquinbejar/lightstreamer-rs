@@ -218,3 +218,106 @@ async fn http_polling_waits_out_a_withheld_poll_and_delivers_data() {
     drop(client);
     server.abort();
 }
+
+/// Issue #11: a buffered polling server returns `CONOK` and `LOOP,0` in one
+/// fixed-length response body with no bound window. Even with `SessionEvents`
+/// dropped, a queued `subscribe` must be serviced between clean rebinds,
+/// observe a single `LS_op=add`, deliver `U`, and close promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_polling_services_queued_subscribe_between_immediate_polls() {
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let address: SocketAddr = listener.local_addr().expect("local addr");
+    let add_count = Arc::new(AtomicUsize::new(0));
+    let add_count_srv = Arc::clone(&add_count);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let add_count = Arc::clone(&add_count_srv);
+            tokio::spawn(async move {
+                let request = read_request(&mut socket).await;
+                let path = request.lines().next().unwrap_or_default();
+                if path.contains("create_session") {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    write_fixed(&mut socket, "CONOK,S1,50000,5000,*\r\nLOOP,0\r\n").await;
+                } else if path.contains("bind_session") {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if add_count.load(Ordering::SeqCst) > 0 {
+                        write_fixed(
+                            &mut socket,
+                            "CONOK,S1,50000,5000,*\r\nSUBOK,1,1,2\r\nU,1,1,ACME|2.5\r\nLOOP,0\r\n",
+                        )
+                        .await;
+                    } else {
+                        write_fixed(&mut socket, "CONOK,S1,50000,5000,*\r\nLOOP,0\r\n").await;
+                    }
+                } else if path.contains("control") {
+                    if request.contains("LS_op=add") {
+                        add_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    write_fixed(&mut socket, &format!("REQOK,{}\r\n", request_id(&request))).await;
+                } else {
+                    write_fixed(&mut socket, "REQOK,1\r\n").await;
+                }
+            });
+        }
+    });
+
+    let config = ClientConfig::builder(
+        ServerAddress::try_new(format!("http://{address}")).expect("valid address"),
+    )
+    .with_transport(Transport::HttpPolling)
+    .build()
+    .expect("valid config");
+
+    let (client, events) = tokio::time::timeout(Duration::from_secs(5), Client::connect(config))
+        .await
+        .expect("connect must not hang")
+        .expect("connect must succeed");
+    // Drop `SessionEvents` immediately, matching the reproduction in issue #11.
+    drop(events);
+
+    let mut updates = client
+        .subscribe(Subscription::new(
+            SubscriptionMode::Merge,
+            ItemGroup::from_items(["item1"]).expect("valid item"),
+            FieldSchema::from_fields(["stock_name", "last_price"]).expect("valid schema"),
+        ))
+        .await
+        .expect("subscribe queued");
+
+    let update = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = updates.next().await {
+            if let SubscriptionEvent::Update(update) = event {
+                return Some(update);
+            }
+        }
+        None
+    })
+    .await
+    .expect("update must arrive within bounded time")
+    .expect("subscription stream must yield an update");
+
+    assert_eq!(
+        update
+            .field_by_name("last_price")
+            .and_then(|value| value.text()),
+        Some("2.5")
+    );
+    assert_eq!(
+        add_count.load(Ordering::SeqCst),
+        1,
+        "server must observe exactly one LS_op=add"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect())
+        .await
+        .expect("disconnect must complete within bounded time");
+    server.abort();
+}

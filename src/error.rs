@@ -113,6 +113,18 @@ pub enum TransportError {
         reason: String,
     },
 
+    /// A control request failed after its bytes may have reached the server,
+    /// so whether the server processed it is unknown
+    /// [`docs/spec/03-requests.md` §§12, 13; `docs/spec/01-foundations.md` §6.1].
+    #[error("control request `{name}` outcome is uncertain: {reason}")]
+    SendUncertain {
+        /// The request name, as TLCP spells it — `control`, `msg`, `heartbeat`
+        /// [`docs/spec/03-requests.md` §1].
+        name: &'static str,
+        /// What went wrong.
+        reason: String,
+    },
+
     /// The peer sent a frame that cannot be turned into TLCP lines — a binary
     /// WebSocket message, or bytes that are not valid UTF-8.
     #[error("malformed frame: {reason}")]
