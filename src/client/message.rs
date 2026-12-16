@@ -268,6 +268,20 @@ pub enum MessageResult {
         /// What stopped it. Never contains a credential.
         reason: String,
     },
+
+    /// The server accepted the message request (`REQOK`), or the request was
+    /// in flight when the session was replaced, so whether the Metadata
+    /// Adapter processed it is unknown [`docs/spec/03-requests.md` §§12, 13;
+    /// `docs/spec/04-notifications.md` §4].
+    ///
+    /// Unlike [`NotSent`](Self::NotSent), blindly replaying this message could
+    /// duplicate an application-level side effect. This crate never resends it
+    /// automatically.
+    Uncertain {
+        /// Why the processing outcome could not be established. Never contains
+        /// a credential.
+        reason: String,
+    },
 }
 
 impl From<WireResult> for MessageResult {
@@ -277,6 +291,7 @@ impl From<WireResult> for MessageResult {
             WireResult::Failed { cause } => Self::Failed(cause.into()),
             WireResult::Refused { cause } => Self::Refused(cause.into()),
             WireResult::NotSent { reason } => Self::NotSent { reason },
+            WireResult::Uncertain { reason } => Self::Uncertain { reason },
         }
     }
 }
