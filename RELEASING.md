@@ -1,15 +1,13 @@
 # Releasing
 
-This is the checklist for cutting a release of `lightstreamer-rs`, most
-importantly the first stable `1.0.0`. It exists because `1.0.0` is not just a
-version bump: it is the first release under the new MIT licence
+This is the self-contained checklist for cutting a release of
+`lightstreamer-rs`. Every `1.x` release ships under the MIT licence
 (`docs/adr/0001-mit-relicensing-clean-room.md`), and getting the release
-mechanics wrong would undermine the clean-room claim the whole rewrite rests
-on. Read the clean-room section of `CLAUDE.md` first if you have not. (It and
-the review referenced below are working-copy documents, kept out of version
-control; if you are reading this from a published crate they are not beside
-it, and `docs/adr/0001-mit-relicensing-clean-room.md` carries the same rule
-in shipped form.)
+mechanics wrong would undermine the clean-room claim the rewrite rests on.
+Read `docs/adr/0001-mit-relicensing-clean-room.md` first if you have not: no
+code in this tree may derive from the `legacy-gpl` branch or any `v0.*` tag,
+and every wire-format behavior must trace back to the official TLCP 2.5.0
+specification distilled under `docs/spec/`.
 
 ## 1. Every push already gates on this
 
@@ -42,32 +40,36 @@ when you are actually about to tag.
 
 ## 3. Manual gates — not automatable, do not skip
 
-These come from `docs/V1_CODE_REVIEW.md`'s release-only blockers and final
-acceptance checklist. None of them are things a script can decide; each needs
-a person or the relevant owning agent to sign off.
+None of these are things a script can decide on its own; each requires explicit
+human review from a clean checkout before tagging and publishing.
 
-- [ ] **`license-auditor` reports CLEAN.** Every wire behavior in `src/`
-      carries a TLCP specification citation (section 3 of
-      `docs/V1_CODE_REVIEW.md`'s classification), no code derives from the
-      `legacy-gpl` lineage, and dependency licenses match `deny.toml`'s
-      policy. This is a provenance judgment, not a lint.
-- [ ] **`architect` gives final validation** on layering and the public
-      surface — R-01 through R-04 in the review (protocol/session/client
-      boundaries, no transport-adapter type in a public signature).
-- [ ] **HTTP streaming and HTTP long polling are implemented and pass the same
-      conformance suite as WebSocket, or `docs/adr/0002-all-three-transports-in-1-0-0.md`
-      is superseded to rescope `1.0.0` to WebSocket only** (review finding
-      L-06). Publishing WebSocket-only against an unsuperseded ADR-0002 is a
-      release blocker, not a warning.
-- [ ] **Every runtime dependency has a recorded approval** — purpose, selected
-      features, MSRV impact, and license conclusion, per `architect` decision
-      (review finding L-09). `cargo deny` passing tells you the resolved tree
-      is license-compatible *today*; it does not tell you anyone decided the
-      dependency belongs here.
-- [ ] **The functional, protocol, API, and architecture checklists in
-      `docs/V1_CODE_REVIEW.md` section 11 are addressed** (or explicitly
-      deferred with a stated reason) — these are the C-xx/P-xx/A-xx/R-xx
-      findings, most of them 🔴 Critical.
+- [ ] **Clean-room provenance audit passes.** Every wire-format behavior in
+      `src/` cites the chapter and section of `docs/spec/` it derives from, no
+      file carries foreign copyright or copyleft notices, no code derives from
+      the `legacy-gpl` branch or any `v0.*` tag
+      (`docs/adr/0001-mit-relicensing-clean-room.md`), and every dependency
+      matches `deny.toml`'s MIT-compatible allow-list.
+- [ ] **Architecture and public surface review passes.** Compile-time module
+      boundaries (`client → session → {protocol, transport port}`, zero I/O or
+      async in `src/protocol/*`, enforced by `tests/architecture.rs`) hold, no
+      private layer or third-party transport/parser type leaks through
+      `src/lib.rs`, `#![forbid(unsafe_code)]` holds, and library paths remain
+      free of `.unwrap()`, `.expect()`, and unchecked indexing.
+- [ ] **Transport support matches documentation and ADR-0002.** WebSocket,
+      HTTP streaming, and HTTP long polling
+      (`docs/adr/0002-all-three-transports-in-1-0-0.md`) all pass their
+      automated test suites, and any transport-specific limitations are
+      documented accurately in `README.md` and `docs/README.md`.
+- [ ] **Every runtime dependency has a recorded justification.** For each
+      runtime dependency in `Cargo.toml`, confirm its purpose, enabled
+      features, MSRV impact (`rust-version`), and MIT-compatible licence.
+      `cargo deny` confirms licence compatibility of the resolved graph; this
+      check confirms each dependency belongs in the public library surface.
+- [ ] **Protocol, session, and security invariants are verified.** Confirm
+      credentials, session identifiers, and control links are redacted from
+      logs, `Debug` output, and errors; subscription recovery, liveness, and
+      bounded backpressure behave as documented; and any known open defects are
+      either resolved or explicitly documented as deferred.
 
 ## 4. Release procedure
 

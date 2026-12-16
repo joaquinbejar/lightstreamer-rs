@@ -21,17 +21,26 @@ the Lightstreamer TLCP protocol, relicensed from GPL-3.0-only to MIT (ADR-0001).
 
 ## The current state of the implementation
 
-Steps 1–6 of [`SPEC.md`](SPEC.md)'s implementation order are written: the pure
-protocol layer, update decoding, the Transport port and its WebSocket adapter,
-the session state machine, the subscription manager, and the public client.
-Step 7 — HTTP streaming and long polling — is not, which is why ADR-0002 below
-is marked as not yet met.
+All seven steps of [`SPEC.md`](SPEC.md)'s implementation order are implemented:
+the pure protocol layer, update decoding (including `^T` TLCP-diff and optional
+RFC 6902 `^P` JSON Patch), the Transport port and all three transports
+(**WebSocket**, **HTTP streaming**, and **HTTP long polling** — matching
+`Transport` in `src/config/options.rs` and satisfying
+[ADR-0002](adr/0002-all-three-transports-in-1-0-0.md)), the session state
+machine, the subscription manager for all four modes (`MERGE`, `DISTINCT`,
+`COMMAND`, `RAW`), and the public client façade.
 
-Written is not finished. A repository-wide review is open against this tree
-(`docs/V1_CODE_REVIEW.md`, kept out of version control alongside the other
-working documents), and its verdict is that the tree is not yet a release
-candidate. It is diagnostic only: citing it is not a clean-room provenance
-trail, and a fix still has to cite the specification.
+Known scope boundaries and current limitations:
+
+- **Mobile Push Notifications (MPN)** are out of scope for v1
+  ([`spec/06-mpn.md`](spec/06-mpn.md)); unrecognized notifications are surfaced
+  verbatim rather than failing the session.
+- **HTTP long polling** uses crate defaults for `LS_polling_millis` and maps
+  the configured keepalive hint to `LS_idle_millis` rather than exposing
+  separate public polling timing knobs.
+- **Release readiness** is governed by the self-contained automated and manual
+  criteria in [`../RELEASING.md`](../RELEASING.md) and the clean-room
+  discipline in [ADR-0001](adr/0001-mit-relicensing-clean-room.md).
 
 ## Architecture Decision Records
 
