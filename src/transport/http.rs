@@ -924,13 +924,15 @@ pub(crate) struct HttpTransport {
 }
 
 impl fmt::Debug for HttpTransport {
-    /// Deliberately omits the address' path and any buffered bytes: the address
-    /// is redacted, and body bytes are not this type's to expose.
+    /// Deliberately omits the address' path, control links, and any buffered
+    /// bytes: the address is redacted, control links report presence only, and
+    /// body bytes are not this type's to expose.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpTransport")
             .field("mode", &self.mode)
             .field("target", &redact(&self.address))
-            .field("control_link", &self.control_link.as_deref().map(redact))
+            .field("control_link_set", &self.control_link.is_some())
+            .field("stream_link_set", &self.stream_link.is_some())
             .field("stream_open", &self.stream.is_some())
             .field("queued_control_lines", &self.control_lines.len())
             .finish()
@@ -1191,13 +1193,8 @@ impl Transport for HttpTransport {
             }
         }
         tracing::debug!(
-            control_link = self
-                .control_link
-                .as_deref()
-                .map(redact)
-                .as_deref()
-                .unwrap_or("<configured address>"),
-            "control link recorded; applies to the next HTTP connection"
+            control_link_set = self.control_link.is_some(),
+            "control link updated; applies to the next HTTP connection"
         );
     }
 
@@ -2286,5 +2283,15 @@ mod tests {
             .unwrap();
         assert_eq!(transport.next_line().await.unwrap().unwrap(), "REQOK,1");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn test_http_debug_redacts_control_link_marker() {
+        let marker = "node-secret-marker.example.org:443";
+        let mut transport =
+            HttpTransport::try_new("https://push.example.com", HttpMode::Streaming).unwrap();
+        transport.set_control_link(Some(marker));
+        assert!(!format!("{transport:?}").contains(marker));
+        assert!(!format!("{transport:#?}").contains(marker));
     }
 }

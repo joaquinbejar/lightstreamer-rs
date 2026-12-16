@@ -304,8 +304,8 @@ impl std::fmt::Debug for WsTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WsTransport")
             .field("target", &redact(&self.address))
-            .field("control_link", &self.control_link.as_deref().map(redact))
-            .field("stream_link", &self.stream_link.as_deref().map(redact))
+            .field("control_link_set", &self.control_link.is_some())
+            .field("stream_link_set", &self.stream_link.is_some())
             .field("socket_open", &self.socket.is_some())
             .finish()
     }
@@ -578,13 +578,8 @@ impl Transport for WsTransport {
             }
         }
         tracing::debug!(
-            control_link = self
-                .control_link
-                .as_deref()
-                .map(redact)
-                .as_deref()
-                .unwrap_or("<configured address>"),
-            "control link recorded; applies to the next websocket established"
+            control_link_set = self.control_link.is_some(),
+            "control link updated; applies to the next websocket established"
         );
     }
 
@@ -1429,5 +1424,14 @@ mod tests {
         transport.close().await.unwrap();
         let _ = done_tx.send(());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn test_ws_debug_redacts_control_link_marker() {
+        let marker = "node-secret-marker.example.org:443";
+        let mut transport = WsTransport::try_new("wss://push.example.com").unwrap();
+        transport.set_control_link(Some(marker));
+        assert!(!format!("{transport:?}").contains(marker));
+        assert!(!format!("{transport:#?}").contains(marker));
     }
 }

@@ -1033,6 +1033,10 @@ pub(crate) enum SessionCommand {
     Unsubscribe {
         /// Which one.
         key: SubscriptionKey,
+        /// Whether the caller's `Updates` receiver was already dropped (so
+        /// there is no consumer left even if `LS_op=delete` fails before
+        /// sending).
+        consumer_dropped: bool,
     },
 
     /// Change a subscription's maximum update frequency
@@ -1199,13 +1203,33 @@ impl SessionHandle {
         self.stop.subscribe()
     }
 
-    /// Removes a subscription.
+    /// Removes a subscription while the caller retains its `Updates` stream.
     ///
     /// # Errors
     ///
     /// [`SessionError::Stopped`] if the driver has already stopped.
     pub(crate) async fn unsubscribe(&self, key: SubscriptionKey) -> Result<(), SessionError> {
-        self.send(SessionCommand::Unsubscribe { key }).await
+        self.send(SessionCommand::Unsubscribe {
+            key,
+            consumer_dropped: false,
+        })
+        .await
+    }
+
+    /// Removes a subscription whose `Updates` receiver was dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Stopped`] if the driver has already stopped.
+    pub(crate) async fn unsubscribe_dropped(
+        &self,
+        key: SubscriptionKey,
+    ) -> Result<(), SessionError> {
+        self.send(SessionCommand::Unsubscribe {
+            key,
+            consumer_dropped: true,
+        })
+        .await
     }
 
     /// Changes a subscription's maximum update frequency.
@@ -1434,6 +1458,16 @@ struct RegistryEntry {
     /// [`docs/spec/02-session-lifecycle.md` §4.4].
     wire: Option<NonZeroU32>,
     state: SubscriptionState,
+    /// Whether an unsubscribe has been requested for this entry. Tracked
+    /// independently of `state` so a delayed `SUBOK`/`SUBCMD` arriving after
+    /// `LS_op=delete` cannot erase the pending removal before a session
+    /// replacement [`docs/spec/03-requests.md` §7;
+    /// `docs/spec/04-notifications.md` §3.4].
+    removing: bool,
+    /// Whether the caller's `Updates` receiver has been dropped. When true,
+    /// a failed `delete` dispatch must never restore the subscription into
+    /// the desired set for future replacement sessions.
+    consumer_dropped: bool,
     /// Whether the server ever confirmed it, in any session. Reported on
     /// re-subscription so the caller knows what it is getting back.
     was_active: bool,
@@ -1472,16 +1506,17 @@ impl Registry {
     /// old one. Subscription ids restart at 1 in the new session
     /// [`docs/spec/02-session-lifecycle.md` §9.5].
     ///
-    /// Entries that were being removed are dropped outright and their keys are
-    /// returned so the driver can emit a terminal `Unsubscribed` event to each
-    /// retained stream: the new session never had them, so no server `UNSUB`
-    /// can ever arrive [`docs/spec/03-requests.md` §7;
-    /// `docs/spec/04-notifications.md` §3.4].
+    /// Entries that were being removed (or whose consumer was dropped) are
+    /// dropped outright; keys with a retained consumer are returned so the
+    /// driver can emit a terminal `Unsubscribed` event to each retained stream
+    /// [`docs/spec/03-requests.md` §7; `docs/spec/04-notifications.md` §3.4].
     fn reset_for_new_session(&mut self) -> Vec<SubscriptionKey> {
         let mut removed = Vec::new();
         self.entries.retain(|key, entry| {
-            if entry.state == SubscriptionState::Removing {
-                removed.push(*key);
+            if entry.removing || entry.consumer_dropped {
+                if !entry.consumer_dropped {
+                    removed.push(*key);
+                }
                 false
             } else {
                 true
@@ -3246,7 +3281,7 @@ impl<T: Transport> SessionDriver<T> {
                     // keep streaming updates; issue a delete so it stops
                     // [`docs/spec/04-notifications.md` §§3.1, 3.2, 3.4].
                     if let Some(key) = rejected_activation_key {
-                        self.unsubscribe(key).await;
+                        self.unsubscribe(key, false).await;
                     }
                 }
             }
@@ -3476,7 +3511,10 @@ impl<T: Transport> SessionDriver<T> {
                 }
                 // The delete failed, so the subscription is still there.
                 PendingKind::Unsubscribe(key) => {
-                    if let Some(entry) = self.registry.entries.get_mut(&key) {
+                    if let Some(entry) = self.registry.entries.get_mut(&key)
+                        && !entry.consumer_dropped
+                    {
+                        entry.removing = false;
                         entry.state = if entry.was_active {
                             SubscriptionState::Active
                         } else {
@@ -3551,6 +3589,8 @@ impl<T: Transport> SessionDriver<T> {
                         spec: *spec,
                         wire: None,
                         state: SubscriptionState::Pending,
+                        removing: false,
+                        consumer_dropped: false,
                         was_active: false,
                         manager,
                     },
@@ -3561,8 +3601,11 @@ impl<T: Transport> SessionDriver<T> {
                 Flow::Continue
             }
 
-            SessionCommand::Unsubscribe { key } => {
-                self.unsubscribe(key).await;
+            SessionCommand::Unsubscribe {
+                key,
+                consumer_dropped,
+            } => {
+                self.unsubscribe(key, consumer_dropped).await;
                 Flow::Continue
             }
 
@@ -3763,23 +3806,28 @@ impl<T: Transport> SessionDriver<T> {
         }
     }
 
-    async fn unsubscribe(&mut self, key: SubscriptionKey) {
+    async fn unsubscribe(&mut self, key: SubscriptionKey, consumer_dropped: bool) {
         let Some(entry) = self.registry.entries.get_mut(&key) else {
             tracing::debug!(key = key.get(), "unsubscribe for an unknown subscription");
             return;
         };
+        entry.consumer_dropped |= consumer_dropped;
+        entry.removing = true;
+        let emit_terminal = !entry.consumer_dropped;
         let Some(sub_id) = entry.wire else {
             // Never issued on this session, so no remote delete is needed and
             // no server `UNSUB` can ever arrive. Remove it locally and emit
             // the terminal event so any retained `Updates` stream ends cleanly
             // [`docs/spec/03-requests.md` §7; `docs/spec/04-notifications.md` §3.4].
             self.registry.entries.remove(&key);
-            self.emit(SessionEvent::Subscription {
-                progressive: None,
-                key,
-                outcome: Box::new(Ok(SubscriptionEvent::Unsubscribed)),
-            })
-            .await;
+            if emit_terminal {
+                self.emit(SessionEvent::Subscription {
+                    progressive: None,
+                    key,
+                    outcome: Box::new(Ok(SubscriptionEvent::Unsubscribed)),
+                })
+                .await;
+            }
             return;
         };
         entry.state = SubscriptionState::Removing;
@@ -3788,7 +3836,10 @@ impl<T: Transport> SessionDriver<T> {
             return;
         };
         let Some(request_id) = self.next_request_id() else {
-            if let Some(entry) = self.registry.entries.get_mut(&key) {
+            if let Some(entry) = self.registry.entries.get_mut(&key)
+                && !entry.consumer_dropped
+            {
+                entry.removing = false;
                 entry.state = if entry.was_active {
                     SubscriptionState::Active
                 } else {
@@ -3816,10 +3867,15 @@ impl<T: Transport> SessionDriver<T> {
                 .await,
             DispatchOutcome::NotSent
         ) {
-            // The delete request never reached the server, so the subscription
-            // is still live there; restore its state so a later session
-            // replacement does not silently discard it.
-            if let Some(entry) = self.registry.entries.get_mut(&key) {
+            // The delete request never reached the server. Only restore the
+            // subscription to the desired set when the caller still holds the
+            // `Updates` stream; if the consumer was already dropped, keep
+            // `removing = true` so a replacement session never re-adds a
+            // subscription with no consumer.
+            if let Some(entry) = self.registry.entries.get_mut(&key)
+                && !entry.consumer_dropped
+            {
+                entry.removing = false;
                 entry.state = if entry.was_active {
                     SubscriptionState::Active
                 } else {
@@ -4360,6 +4416,8 @@ mod tests {
         properties: TransportProperties,
         scripts: VecDeque<Vec<Step>>,
         current: VecDeque<Step>,
+        /// Fail `LS_op=delete` control requests with `TransportError::Send`.
+        fail_deletes: bool,
         /// How many of the next `send_control` calls fail with `SendUncertain`.
         uncertain_control_failures: usize,
         /// How many of the next `send_control` calls fail. Models a control
@@ -4382,12 +4440,18 @@ mod tests {
                 properties,
                 scripts: scripts.into(),
                 current: VecDeque::new(),
+                fail_deletes: false,
                 uncertain_control_failures: 0,
                 control_failures: 0,
                 hangs_on_open: false,
                 open_delay: Duration::ZERO,
                 log: Arc::new(Mutex::new(MockLog::default())),
             }
+        }
+
+        fn failing_deletes(mut self) -> Self {
+            self.fail_deletes = true;
+            self
         }
 
         fn failing_controls_uncertain(mut self, count: usize) -> Self {
@@ -4492,11 +4556,18 @@ mod tests {
             let name = request.name;
             // The attempt is logged either way, so an `AwaitControls` gate
             // still fires for a request that failed to go out.
+            let is_delete = request.parameters.contains("LS_op=delete");
             self.log
                 .lock()
                 .expect("mock log poisoned")
                 .controls
                 .push(request);
+            if self.fail_deletes && is_delete {
+                return Err(TransportError::Send {
+                    name,
+                    reason: "delete control connection refused".to_owned(),
+                });
+            }
             if self.uncertain_control_failures > 0
                 && let Some(remaining) = self.uncertain_control_failures.checked_sub(1)
             {
@@ -6009,6 +6080,7 @@ mod tests {
                 },
                 SessionCommand::Unsubscribe {
                     key: SubscriptionKey(1),
+                    consumer_dropped: false,
                 },
             ],
         )
@@ -6723,6 +6795,7 @@ mod tests {
                 },
                 SessionCommand::Unsubscribe {
                     key: SubscriptionKey(1),
+                    consumer_dropped: false,
                 },
             ],
         )
@@ -7616,6 +7689,7 @@ mod tests {
                 },
                 SessionCommand::Unsubscribe {
                     key: SubscriptionKey(1),
+                    consumer_dropped: false,
                 },
             ],
         )
@@ -7644,5 +7718,112 @@ mod tests {
             .filter(|params| params.contains("LS_op=add"))
             .count();
         assert_eq!(add_count, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_dropped_updates_with_failed_delete_does_not_readd_on_replacement() {
+        // Subscribe on S1, activate, then drop `Updates` (`consumer_dropped:
+        // true`) whose `LS_op=delete` fails before sending (`NotSent`). When
+        // S1 is replaced by S6, the driver MUST NOT re-add the dropped
+        // subscription on the new session.
+        let first = vec![
+            line(F1_CONOK),
+            Step::AwaitControls(1),
+            line("REQOK,1"),
+            line("SUBOK,1,1,3"),
+            Step::AwaitControls(2),
+            line("END,48,please reconnect"),
+        ];
+        let second = vec![line(F6_CONOK), line(SERVER_END)];
+
+        let transport = MockTransport::new(websocket(), vec![first, second]).failing_deletes();
+        let log = Arc::clone(&transport.log);
+        let (driver, handle, mut events) = connect(transport, options()).expect("valid options");
+        let task = tokio::spawn(driver.run());
+
+        handle
+            .subscribe_with_key(SubscriptionKey(1), spec())
+            .await
+            .expect("subscribe queued");
+        handle
+            .unsubscribe_dropped(SubscriptionKey(1))
+            .await
+            .expect("unsubscribe_dropped queued");
+
+        while events.recv().await.is_some() {}
+        let _ = task.await;
+
+        let add_count = log
+            .lock()
+            .expect("mock log")
+            .controls
+            .iter()
+            .filter(|req| req.parameters.contains("LS_op=add"))
+            .count();
+        assert_eq!(
+            add_count, 1,
+            "replacement must not re-add a subscription whose Updates stream was dropped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_delayed_subok_during_unsubscribe_still_finishes_on_replacement() {
+        // Order: `add` -> `delete` -> delayed `SUBOK` -> session replacement.
+        // The delayed `SUBOK` must not erase the pending removal: the
+        // replacement must still emit one `Unsubscribed` and send no `add` on
+        // the new session.
+        let first = vec![
+            line(F1_CONOK),
+            Step::AwaitControls(1),
+            line("REQOK,1"),
+            Step::AwaitControls(2),
+            line("SUBOK,1,1,3"),
+            line("END,48,please reconnect"),
+        ];
+        let second = vec![line(F6_CONOK), line(SERVER_END)];
+
+        let outcome = drive(
+            websocket(),
+            options(),
+            vec![first, second],
+            vec![
+                SessionCommand::Subscribe {
+                    key: SubscriptionKey(1),
+                    spec: Box::new(spec()),
+                },
+                SessionCommand::Unsubscribe {
+                    key: SubscriptionKey(1),
+                    consumer_dropped: false,
+                },
+            ],
+        )
+        .await;
+
+        let unsubs: Vec<(Option<u64>, SubscriptionKey)> = outcome
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Subscription {
+                    progressive,
+                    key,
+                    outcome,
+                } if matches!(outcome.as_ref(), Ok(SubscriptionEvent::Unsubscribed)) => {
+                    Some((*progressive, *key))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            unsubs,
+            vec![(None, SubscriptionKey(1))],
+            "delayed SUBOK must not prevent terminal Unsubscribed on replacement"
+        );
+        let add_count = outcome
+            .controls()
+            .iter()
+            .filter(|params| params.contains("LS_op=add"))
+            .count();
+        assert_eq!(add_count, 1, "replacement must not re-add the subscription");
     }
 }

@@ -621,7 +621,7 @@ pub(crate) async fn issue_unsubscriptions(
         // alive for good.
         let sent = tokio::select! {
             biased;
-            result = handle.unsubscribe(key) => result.is_ok(),
+            result = handle.unsubscribe_dropped(key) => result.is_ok(),
             () = stopped(&mut stop) => break,
         };
         if !sent {

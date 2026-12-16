@@ -8,34 +8,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `MAX_CHANNEL_CAPACITY` and `ConfigError::ChannelCapacityTooLarge` to validate
-  `update_channel_capacity` and `session_event_channel_capacity` during
-  `ClientConfigBuilder::build`.
-- `MessageResult::Uncertain` for numbered messages accepted (`REQOK`) on a
-  session that was replaced before `MSGDONE`/`MSGFAIL` arrived, or whose
-  transport write/response failed after bytes may have reached the server
-  (TLCP 2.5.0, `docs/spec/03-requests.md` §§12–13 and
+- `MAX_CHANNEL_CAPACITY` and `ConfigError::ChannelCapacityTooLarge`.
+- `MessageResult::Uncertain` for numbered messages in flight when a session is
+  replaced or when a transport write/response fails after bytes may have
+  reached the server (TLCP 2.5.0, `docs/spec/03-requests.md` §§12–13 and
   `docs/spec/04-notifications.md` §4).
 - `TransportError::SendUncertain` and `SessionEvent::RequestOutcomeUncertain`
   to distinguish control requests that failed before submission from requests
   whose outcome is unknown after writing (`docs/spec/01-foundations.md` §6.1;
   `docs/spec/03-requests.md` §§12–13).
 
+### Changed
+
+- `ClientConfigBuilder::build` now rejects `update_capacity` and
+  `session_event_capacity` values above `MAX_CHANNEL_CAPACITY` (`65_536`) with
+  `ConfigError::ChannelCapacityTooLarge`.
+- `ServerAddress::try_new` now validates bracketed IPv6 literals with
+  `std::net::Ipv6Addr` (rejecting malformed literals, zone identifiers such as
+  `fe80::1%25eth0`, and trailing garbage after `]`).
+
 ### Fixed
 
 - Redacted `SessionId` in `Debug` and `Display` output, logged session
-  `generation` instead of raw session identifiers, and redacted WebSocket
-  control links in diagnostics (`docs/spec/02-session-lifecycle.md` §3.1).
+  `generation` instead of raw session identifiers, and logged only presence
+  (`control_link_set`) for control links in both HTTP and WebSocket diagnostics
+  (`docs/spec/02-session-lifecycle.md` §3.1).
 - Reserved session command queue capacity in `Client::subscribe` before
   registering router routes so cancelled subscriptions never leak orphaned
   routes (`docs/spec/03-requests.md` §6).
 - Emitted a terminal `SubscriptionEvent::Unsubscribed` event when
   unsubscribing an unissued subscription or replacing a session while an
-  unsubscribe is in flight, and restored state when an unsubscribe dispatch
-  fails before sending (`docs/spec/03-requests.md` §7;
+  unsubscribe is in flight (even if a delayed `SUBOK` arrived), and avoided
+  re-adding subscriptions whose `Updates` stream was dropped if `delete` failed
+  before sending (`docs/spec/03-requests.md` §7;
   `docs/spec/04-notifications.md` §3.4).
-- Validated bracketed IPv6 server addresses with `std::net::Ipv6Addr` and
-  rejected trailing garbage after `]` in `ServerAddress::try_new`.
 - Optimized `ItemUpdate::is_field_changed` from linear scan to O(1) on full
   snapshots and O(log k) binary search on partial updates with zero extra
   memory (`docs/spec/04-notifications.md` §2.3).
