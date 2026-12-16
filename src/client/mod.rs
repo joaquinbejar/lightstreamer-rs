@@ -95,13 +95,28 @@ impl ClientId {
     /// handles interchangeable again, which is the whole thing being
     /// prevented.
     fn allocate() -> Result<Self> {
+        Self::allocate_from(&NEXT_CLIENT_ID)
+    }
+
+    /// Allocates the next unused identity from `counter` without wrapping.
+    ///
+    /// Uses a `compare_exchange_weak` loop instead of `AtomicU64::fetch_update`
+    /// so it compiles cleanly without deprecation warnings on newer toolchains
+    /// while remaining compatible with the declared MSRV (Rust 1.88).
+    fn allocate_from(counter: &std::sync::atomic::AtomicU64) -> Result<Self> {
         use std::sync::atomic::Ordering::Relaxed;
-        NEXT_CLIENT_ID
-            .fetch_update(Relaxed, Relaxed, |current| current.checked_add(1))
-            .map(Self)
-            .map_err(|_| Error::Internal {
-                reason: "this process has run out of client identities".to_owned(),
-            })
+        let mut current = counter.load(Relaxed);
+        loop {
+            let Some(next) = current.checked_add(1) else {
+                return Err(Error::Internal {
+                    reason: "this process has run out of client identities".to_owned(),
+                });
+            };
+            match counter.compare_exchange_weak(current, next, Relaxed, Relaxed) {
+                Ok(_) => return Ok(Self(current)),
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// The identity as a number, for `Display` and for logs.
@@ -1984,5 +1999,29 @@ mod tests {
             Ok(()) => {}
             Err(_) => panic!("the router did not stop while a stream was full"),
         }
+    }
+
+    #[test]
+    fn test_client_id_allocate_from_advances_and_exhausts_without_wrapping() {
+        let counter = std::sync::atomic::AtomicU64::new(1);
+        assert_eq!(
+            ClientId::allocate_from(&counter).map(ClientId::get).ok(),
+            Some(1)
+        );
+        assert_eq!(
+            ClientId::allocate_from(&counter).map(ClientId::get).ok(),
+            Some(2)
+        );
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        let exhausted = std::sync::atomic::AtomicU64::new(u64::MAX);
+        assert!(matches!(
+            ClientId::allocate_from(&exhausted),
+            Err(Error::Internal { .. })
+        ));
+        assert_eq!(
+            exhausted.load(std::sync::atomic::Ordering::Relaxed),
+            u64::MAX
+        );
     }
 }

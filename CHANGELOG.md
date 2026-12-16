@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- Replaced deprecated `AtomicU64::fetch_update` calls in client and subscription
+  key allocation with an MSRV-compatible `compare_exchange_weak` loop, keeping
+  checked exhaustion behavior and clean strict Clippy builds on Rust 1.100+.
+- Hardened `make package-check` (and `make release-check`) to propagate exit
+  failures from `cargo package --list` and reject empty package listings.
+
 ## 1.0.1 — 2026-09-18
 
 ### Changed

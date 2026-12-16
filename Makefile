@@ -82,11 +82,15 @@ msrv: ## Build and test against the MSRV declared in Cargo.toml (rust-version)
 	cargo +$(MSRV) test --all-features
 
 package-check: ## Fail if internal tooling leaks into `cargo package --list`
-	@list="$$(cargo package --list --allow-dirty)"; \
+	@list="$$(cargo package --list --allow-dirty)" || exit $$?; \
+	if [ -z "$$(printf '%s' "$$list" | tr -d '[:space:]')" ]; then \
+		echo "package-check: cargo package --list produced an empty listing" >&2; \
+		exit 1; \
+	fi; \
 	forbidden="$$(printf '%s\n' "$$list" | grep -E '^(\.claude|\.agents|\.codex|rules)/' || true)"; \
 	if [ -n "$$forbidden" ]; then \
-		echo "internal tooling present in the packaged crate:"; \
-		echo "$$forbidden"; \
+		echo "internal tooling present in the packaged crate:" >&2; \
+		echo "$$forbidden" >&2; \
 		exit 1; \
 	fi; \
 	count="$$(printf '%s\n' "$$list" | wc -l | tr -d ' ')"; \
@@ -128,7 +132,10 @@ release-check: package-check deny ## Verify version/LICENSE/CHANGELOG are releas
 	if ! grep -qi "GPL" CHANGELOG.md || ! grep -qi "MIT" CHANGELOG.md; then \
 		echo "release-check: CHANGELOG.md does not state the MIT relicensing against the GPL history"; exit 1; \
 	fi; \
-	list="$$(cargo package --list --allow-dirty)"; \
+	list="$$(cargo package --list --allow-dirty)" || exit $$?; \
+	if [ -z "$$(printf '%s' "$$list" | tr -d '[:space:]')" ]; then \
+		echo "release-check: cargo package --list produced an empty listing" >&2; exit 1; \
+	fi; \
 	if ! printf '%s\n' "$$list" | grep -qx "LICENSE"; then \
 		echo "release-check: LICENSE is not present in \`cargo package --list\`"; exit 1; \
 	fi; \
