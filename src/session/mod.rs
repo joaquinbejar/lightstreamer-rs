@@ -3580,11 +3580,16 @@ impl<T: Transport> SessionDriver<T> {
     async fn send_message(&mut self, message: OutgoingMessage) {
         let (sequence, prog) = message.identity();
 
-        // `msg` needs a bound session for the same reason every control
-        // request does, and — unlike a subscription — there is nothing
-        // meaningful to do with it until one exists.
-        let session = match (self.stream_state, self.session.clone()) {
-            (StreamState::Bound, Some(session)) => session,
+        // On transports where control requests share the stream connection
+        // (WebSocket), `msg` requires a bound stream. On HTTP transports
+        // (`!control_shares_stream`), control requests open their own parallel
+        // connection, so a message can still be sent between polls as long as
+        // a session exists [`docs/spec/01-foundations.md` §3;
+        // `docs/spec/02-session-lifecycle.md` §7.1].
+        let can_send =
+            self.stream_state == StreamState::Bound || !self.properties.control_shares_stream;
+        let session = match (can_send, self.session.clone()) {
+            (true, Some(session)) => session,
             _ => {
                 tracing::debug!(?sequence, ?prog, "message not sent: no session is bound");
                 self.emit(SessionEvent::Message {
@@ -3826,31 +3831,43 @@ impl<T: Transport> SessionDriver<T> {
             // [`docs/spec/03-requests.md` §6.1].
             ack: None,
         };
-        if !self
+        match self
             .dispatch(&request, request_id, PendingKind::Subscribe(key))
             .await
-            .is_sent()
         {
-            // The `add` never reached the server, so the binding recorded a
-            // moment ago is a fiction: the subscription would sit in the
-            // registry looking issued, be skipped by every later
-            // `issue_unbound_subscriptions`, and never be established again —
-            // a subscription lost in silence. Releasing the binding puts it
-            // back in the set that is re-issued at the next bind.
-            //
-            // The `LS_subId` itself is **not** returned to the pool: ids
-            // "must not be reused" within a session
-            // [`docs/spec/02-session-lifecycle.md` §4.4], so the next attempt
-            // allocates a fresh one.
-            if let Some(entry) = self.registry.entries.get_mut(&key) {
-                entry.wire = None;
+            DispatchOutcome::Sent => {}
+            DispatchOutcome::NotSent => {
+                // The `add` never reached the server, so the binding recorded a
+                // moment ago is a fiction: releasing it puts the subscription
+                // back in the set that is re-issued at the next bind.
+                //
+                // The `LS_subId` itself is **not** returned to the pool: ids
+                // "must not be reused" within a session
+                // [`docs/spec/02-session-lifecycle.md` §4.4], so the next
+                // attempt allocates a fresh one.
+                if let Some(entry) = self.registry.entries.get_mut(&key) {
+                    entry.wire = None;
+                }
+                self.registry.by_sub_id.remove(&sub_id.get());
+                tracing::warn!(
+                    key = key.get(),
+                    "subscription could not be issued; it will be retried on the next bind"
+                );
+                return None;
             }
-            self.registry.by_sub_id.remove(&sub_id.get());
-            tracing::warn!(
-                key = key.get(),
-                "subscription could not be issued; it will be retried on the next bind"
-            );
-            return None;
+            DispatchOutcome::Uncertain(_) => {
+                // The `add` may already have reached the server (for example,
+                // the HTTP control response was dropped). Keep the wire binding
+                // intact so a later `SUBOK` still activates it and a rebind of
+                // the same session does not send a duplicate `LS_op=add`; it
+                // will only be re-issued if the session is replaced
+                // [`docs/spec/02-session-lifecycle.md` §4.4].
+                tracing::warn!(
+                    key = key.get(),
+                    "subscription add outcome is uncertain; keeping binding for this session"
+                );
+                return None;
+            }
         }
 
         Some(ResubscribedEntry {
@@ -4229,6 +4246,8 @@ mod tests {
         properties: TransportProperties,
         scripts: VecDeque<Vec<Step>>,
         current: VecDeque<Step>,
+        /// How many of the next `send_control` calls fail with `SendUncertain`.
+        uncertain_control_failures: usize,
         /// How many of the next `send_control` calls fail. Models a control
         /// request that never reaches the server.
         control_failures: usize,
@@ -4249,11 +4268,17 @@ mod tests {
                 properties,
                 scripts: scripts.into(),
                 current: VecDeque::new(),
+                uncertain_control_failures: 0,
                 control_failures: 0,
                 hangs_on_open: false,
                 open_delay: Duration::ZERO,
                 log: Arc::new(Mutex::new(MockLog::default())),
             }
+        }
+
+        fn failing_controls_uncertain(mut self, count: usize) -> Self {
+            self.uncertain_control_failures = count;
+            self
         }
 
         fn failing_controls(mut self, count: usize) -> Self {
@@ -4358,6 +4383,15 @@ mod tests {
                 .expect("mock log poisoned")
                 .controls
                 .push(request);
+            if self.uncertain_control_failures > 0
+                && let Some(remaining) = self.uncertain_control_failures.checked_sub(1)
+            {
+                self.uncertain_control_failures = remaining;
+                return Err(TransportError::SendUncertain {
+                    name,
+                    reason: "control response dropped after POST".to_owned(),
+                });
+            }
             if self.control_failures > 0
                 && let Some(remaining) = self.control_failures.checked_sub(1)
             {
@@ -7316,5 +7350,59 @@ mod tests {
             unsubscribed_count, 1,
             "UNSUB after cleanup delete must terminate the subscription stream"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_uncertain_subscribe_keeps_binding_across_rebind_until_subok() {
+        // First `add` fails with `SendUncertain` (e.g. HTTP response dropped
+        // after writing POST). The session then cleanly rebinds (`LOOP,0`).
+        // The driver must NOT issue a duplicate `LS_op=add` on the rebound
+        // session, and a `SUBOK,1,...` on the rebound stream must activate the
+        // original subscription.
+        let first = vec![line(F1_CONOK), Step::AwaitControls(1), line("LOOP,0")];
+        let second = vec![
+            line(F1_CONOK),
+            line("SUBOK,1,1,3"),
+            line("U,1,1,a|b|c"),
+            line(SERVER_END),
+        ];
+
+        let transport =
+            MockTransport::new(websocket(), vec![first, second]).failing_controls_uncertain(1);
+        let log = Arc::clone(&transport.log);
+        let (driver, handle, mut events) = connect(transport, options()).expect("valid options");
+        let task = tokio::spawn(driver.run());
+
+        handle
+            .subscribe_with_key(SubscriptionKey(1), spec())
+            .await
+            .expect("subscribe queued");
+
+        let mut activated = 0usize;
+        let mut updates = 0usize;
+        while let Some(event) = events.recv().await {
+            if let SessionEvent::Subscription { outcome, .. } = event {
+                match outcome.as_ref() {
+                    Ok(SubscriptionEvent::Activated { .. }) => activated += 1,
+                    Ok(SubscriptionEvent::Update(_)) => updates += 1,
+                    _ => {}
+                }
+            }
+        }
+        let _ = task.await;
+
+        let add_count = log
+            .lock()
+            .expect("mock log")
+            .controls
+            .iter()
+            .filter(|req| req.parameters.contains("LS_op=add"))
+            .count();
+        assert_eq!(
+            add_count, 1,
+            "must not send a duplicate LS_op=add on rebind"
+        );
+        assert_eq!(activated, 1, "delayed SUBOK must activate the kept binding");
+        assert_eq!(updates, 1, "subsequent update must be delivered");
     }
 }

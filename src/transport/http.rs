@@ -1048,13 +1048,25 @@ impl HttpTransport {
                 reason: error.to_string(),
             })?;
         if !is_success(head.code) {
-            return Err(TransportError::Send {
-                name: request.name,
-                reason: format!(
-                    "server answered the control request with HTTP {}",
-                    head.code
-                ),
-            });
+            // The whole POST request was already written; a 5xx response (such
+            // as a proxy 502/504) does not prove the server never processed
+            // it, so classify 5xx as uncertain rather than definite non-delivery
+            // [`docs/spec/03-requests.md` §§12, 13; `docs/spec/01-foundations.md` §6.1].
+            let reason = format!(
+                "server answered the control request with HTTP {}",
+                head.code
+            );
+            return if head.code >= 500 {
+                Err(TransportError::SendUncertain {
+                    name: request.name,
+                    reason,
+                })
+            } else {
+                Err(TransportError::Send {
+                    name: request.name,
+                    reason,
+                })
+            };
         }
 
         let mut framing = head.framing;
@@ -1967,8 +1979,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, TransportError::Send { .. }),
-            "got {error:?}"
+            matches!(error, TransportError::SendUncertain { .. }),
+            "503 after writing POST must be SendUncertain, got {error:?}"
         );
         server.await.unwrap();
     }
@@ -2207,6 +2219,14 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nREQOK,1\r\n\r\n",
             ),
             ("dropped before response headers after full POST", b""),
+            (
+                "502 Bad Gateway after full POST",
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "504 Gateway Timeout after full POST",
+                b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n",
+            ),
         ];
 
         for &(label, raw_response) in cases {
