@@ -151,12 +151,12 @@ pub(crate) trait Transport {
 pub(crate) enum AnyTransport {
     /// TLCP over WebSocket, with control requests multiplexed on the stream
     /// connection [`docs/spec/02-session-lifecycle.md` §1].
-    WebSocket(ws::WsTransport),
+    WebSocket(Box<ws::WsTransport>),
     /// TLCP over HTTP — streaming or long polling — with each control request
     /// on its own connection, whose response is forwarded onto the one line
     /// stream [`docs/spec/01-foundations.md` §3;
     /// `docs/adr/0007-transport-port-shape.md`].
-    Http(http::HttpTransport),
+    Http(Box<http::HttpTransport>),
 }
 
 impl Transport for AnyTransport {

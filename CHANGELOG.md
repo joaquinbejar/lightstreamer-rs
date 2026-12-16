@@ -9,11 +9,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `MessageResult::Uncertain` for numbered messages accepted (`REQOK`) on a
-  session that was replaced before `MSGDONE`/`MSGFAIL` arrived (TLCP 2.5.0,
-  `docs/spec/03-requests.md` §§12–13 and `docs/spec/04-notifications.md` §4).
+  session that was replaced before `MSGDONE`/`MSGFAIL` arrived, or whose
+  transport write/response failed after bytes may have reached the server
+  (TLCP 2.5.0, `docs/spec/03-requests.md` §§12–13 and
+  `docs/spec/04-notifications.md` §4).
+- `TransportError::SendUncertain` and `SessionEvent::RequestOutcomeUncertain`
+  to distinguish control requests that failed before submission from requests
+  whose outcome is unknown after writing (`docs/spec/01-foundations.md` §6.1;
+  `docs/spec/03-requests.md` §§12–13).
 
 ### Fixed
 
+- Drained ready commands and stop signals between zero-delay clean rebinds so
+  buffered HTTP long-polling responses (`CONOK` + `LOOP,0`) cannot starve
+  queued subscriptions or shutdown (`docs/spec/02-session-lifecycle.md` §7.1,
+  §4.2).
+- Removed the inner 30-second timeout from reading the HTTP stream response
+  head so long-polling requests honor the full negotiated `LS_idle_millis`
+  establishment budget while keeping a finite connect/write timeout and prompt
+  stop (`docs/spec/02-session-lifecycle.md` §7.2).
+- Tracked the active stream's host separately from the configured address in
+  both HTTP and WebSocket transports so a wildcard `*` control link on a
+  rebound stream preserves cluster affinity
+  (`docs/spec/02-session-lifecycle.md` §3.1, p. 27).
+- Validated HTTP control response completion per framing mode (`Content-Length`,
+  chunked, close-delimited) and rejected empty control bodies, reporting
+  post-write failures as uncertain delivery without replaying messages
+  (`docs/spec/01-foundations.md` §6.1; `docs/spec/03-requests.md` §§12–13).
+- Bounded WebSocket writes and close handshakes with timeouts, retired the
+  socket on interrupted/timed-out writes, and raced session control/heartbeat
+  sends and close against the stop lane (`docs/spec/02-session-lifecycle.md`
+  §§8.1, 8.4).
 - Invalidated the affected item's field baseline after an undecodable `U`
   update so subsequent delta updates cannot present stale values as current; a
   complete replacement update or resubscribe restores the item while

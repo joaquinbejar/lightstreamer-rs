@@ -809,22 +809,25 @@ async fn read_head(socket: &mut Conn) -> Result<Head, TransportError> {
     }
 }
 
-/// Connects to `endpoint`, writes the `POST`, and reads the response head.
+/// Connects to `endpoint` and writes the HTTP `POST` request.
 ///
-/// Leaves the socket positioned at the start of the body.
-async fn open_post(
-    endpoint: &Endpoint,
-    target: &str,
-    body: &str,
-) -> Result<(Conn, Head), TransportError> {
+/// Separated from [`read_head`] so that:
+/// - Stream opens can bound TCP/TLS connect + request write with
+///   [`HANDSHAKE_TIMEOUT`] while allowing the HTTP response head to wait for
+///   the full session establishment budget (including a polling server's
+///   negotiated `LS_idle_millis`) [`docs/spec/02-session-lifecycle.md` §7.2].
+/// - Control requests can distinguish a failure before writing (definite
+///   non-delivery, [`TransportError::Send`]) from a failure while writing or
+///   reading the response (unknown outcome, [`TransportError::SendUncertain`])
+///   [`docs/spec/03-requests.md` §§12, 13; `docs/spec/01-foundations.md` §6.1].
+async fn send_post(endpoint: &Endpoint, target: &str, body: &str) -> Result<Conn, TransportError> {
     let mut socket = dial(endpoint).await?;
     write_request(&mut socket, target, &endpoint.authority, body)
         .await
         .map_err(|error| TransportError::ConnectionLost {
             reason: error.to_string(),
         })?;
-    let head = read_head(&mut socket).await?;
-    Ok((socket, head))
+    Ok(socket)
 }
 
 /// Whether a status code is a success.
@@ -898,6 +901,12 @@ pub(crate) struct HttpTransport {
     /// next stream connection and every control request
     /// [`docs/spec/02-session-lifecycle.md` §3.1].
     control_link: Option<String>,
+    /// The control link actually used to open the current stream connection,
+    /// tracked separately from `address` so that a wildcard `*` control link
+    /// on a rebound stream preserves cluster affinity to this node rather than
+    /// reverting to the initial configured address
+    /// [`docs/spec/02-session-lifecycle.md` §3.1, p. 27].
+    stream_link: Option<String>,
     /// The live stream connection, absent before the first open and after any
     /// close or end.
     stream: Option<StreamConn>,
@@ -910,6 +919,8 @@ pub(crate) struct HttpTransport {
     /// The final line of a cleanly ended body, held until every earlier line
     /// has been yielded.
     pending_final: Option<Result<String, TransportError>>,
+    /// Ceiling for TCP/TLS connect plus writing the HTTP stream request.
+    handshake_timeout: Duration,
 }
 
 impl fmt::Debug for HttpTransport {
@@ -946,11 +957,19 @@ impl HttpTransport {
             mode,
             address,
             control_link: None,
+            stream_link: None,
             stream: None,
             lines: LineBuffer::default(),
             control_lines: VecDeque::new(),
             pending_final: None,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
         })
+    }
+
+    #[cfg(test)]
+    fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
     }
 
     /// The endpoint the next connection should target, control link applied.
@@ -997,9 +1016,34 @@ impl HttpTransport {
         })?;
         let target = format!("{}?LS_protocol={PROTOCOL_VERSION}", request.path);
 
-        let (mut socket, head) = open_post(&endpoint, &target, &request.parameters)
+        // Failure while connecting is definite non-delivery: no request bytes
+        // left this client.
+        let mut socket = dial(&endpoint)
             .await
             .map_err(|error| TransportError::Send {
+                name: request.name,
+                reason: error.to_string(),
+            })?;
+
+        // Once we start writing the POST request, any write error, dropped
+        // response head, or incomplete response body leaves server processing
+        // uncertain [`docs/spec/03-requests.md` §§12, 13;
+        // `docs/spec/01-foundations.md` §6.1].
+        write_request(
+            &mut socket,
+            &target,
+            &endpoint.authority,
+            &request.parameters,
+        )
+        .await
+        .map_err(|error| TransportError::SendUncertain {
+            name: request.name,
+            reason: error.to_string(),
+        })?;
+
+        let head = read_head(&mut socket)
+            .await
+            .map_err(|error| TransportError::SendUncertain {
                 name: request.name,
                 reason: error.to_string(),
             })?;
@@ -1021,7 +1065,7 @@ impl HttpTransport {
             let complete = match decode_body(&mut framing, &mut pending, &mut out) {
                 Ok(complete) => complete,
                 Err(error) => {
-                    return Err(TransportError::Send {
+                    return Err(TransportError::SendUncertain {
                         name: request.name,
                         reason: error.to_string(),
                     });
@@ -1029,7 +1073,7 @@ impl HttpTransport {
             };
             body.extend_from_slice(&out);
             if body.len() > MAX_CONTROL_BODY_BYTES {
-                return Err(TransportError::Send {
+                return Err(TransportError::SendUncertain {
                     name: request.name,
                     reason: format!(
                         "control response exceeded this client's limit of {MAX_CONTROL_BODY_BYTES} bytes"
@@ -1041,20 +1085,33 @@ impl HttpTransport {
             }
             if out.is_empty() {
                 let mut scratch = [0u8; READ_BUFFER_BYTES];
-                let read =
-                    socket
-                        .read(&mut scratch)
-                        .await
-                        .map_err(|error| TransportError::Send {
-                            name: request.name,
-                            reason: error.to_string(),
-                        })?;
+                let read = socket.read(&mut scratch).await.map_err(|error| {
+                    TransportError::SendUncertain {
+                        name: request.name,
+                        reason: error.to_string(),
+                    }
+                })?;
                 if read == 0 {
-                    // A close ends the body — for `Content-Length`/chunked this
-                    // may be premature, but the lines gathered so far are still
-                    // parsed; a missing response then simply leaves the request
-                    // pending, which the session times out like any other.
-                    break;
+                    // Validate body completion per HTTP framing mode before
+                    // accepting EOF [`docs/spec/01-foundations.md` §6.1].
+                    match framing {
+                        BodyFraming::UntilClose => break,
+                        BodyFraming::Length(remaining) => {
+                            return Err(TransportError::SendUncertain {
+                                name: request.name,
+                                reason: format!(
+                                    "control response truncated with {remaining} bytes remaining"
+                                ),
+                            });
+                        }
+                        BodyFraming::Chunked(_) => {
+                            return Err(TransportError::SendUncertain {
+                                name: request.name,
+                                reason: "control response ended before the terminating chunk"
+                                    .to_owned(),
+                            });
+                        }
+                    }
                 }
                 if let Some(slice) = scratch.get(..read) {
                     pending.extend_from_slice(slice);
@@ -1062,10 +1119,17 @@ impl HttpTransport {
             }
         }
 
-        split_body_lines(&body).map_err(|error| TransportError::Send {
+        let lines = split_body_lines(&body).map_err(|error| TransportError::SendUncertain {
             name: request.name,
             reason: error.to_string(),
-        })
+        })?;
+        if lines.is_empty() {
+            return Err(TransportError::SendUncertain {
+                name: request.name,
+                reason: "control response body was empty".to_owned(),
+            });
+        }
+        Ok(lines)
     }
 }
 
@@ -1094,22 +1158,26 @@ impl Transport for HttpTransport {
 
     /// Records the control link for the next connection this transport opens.
     ///
-    /// Unlike WebSocket — where control requests ride the stream connection and
-    /// there is nothing to redirect — HTTP opens a fresh connection for the next
-    /// stream rebind and for **every** control request, so the control link
-    /// takes real effect: "the address … to which every following session
-    /// rebind and control request must be sent … in case this requires the
-    /// establishment of a new socket" [`docs/spec/02-session-lifecycle.md`
-    /// §3.1]. Both are new sockets on HTTP.
-    ///
-    /// `None` and the special value `*` both restore the configured address.
+    /// - `Some(host)` (not `*`) redirects subsequent rebinds and control
+    ///   requests to `host` [`docs/spec/02-session-lifecycle.md` §3.1, p. 27].
+    /// - `Some("*")` keeps the address to which **this** stream connection was
+    ///   actually opened (`self.stream_link`), preserving cluster affinity
+    ///   across rebound streams [ibid.].
+    /// - `None` (or empty) resets both links back to the originally configured
+    ///   address (used when creating a fresh session).
     fn set_control_link(&mut self, host: Option<&str>) {
-        self.control_link = match host {
-            Some(host) if !host.trim().is_empty() && host.trim() != CONTROL_LINK_SAME => {
-                Some(host.trim().to_owned())
+        match host.map(str::trim) {
+            Some(CONTROL_LINK_SAME) => {
+                self.control_link = self.stream_link.clone();
             }
-            _ => None,
-        };
+            Some(host) if !host.is_empty() => {
+                self.control_link = Some(host.to_owned());
+            }
+            _ => {
+                self.control_link = None;
+                self.stream_link = None;
+            }
+        }
         tracing::debug!(
             control_link = self
                 .control_link
@@ -1153,15 +1221,21 @@ impl Transport for HttpTransport {
             }
         };
 
+        let used_link = self.control_link.clone();
         let endpoint = self.endpoint()?;
         // A new connection every time; whatever the previous one held is gone.
         self.reset_stream();
 
-        let (socket, head) = timeout(HANDSHAKE_TIMEOUT, open_post(&endpoint, &target, &body))
+        // Bound TCP/TLS connect + request write by `HANDSHAKE_TIMEOUT`, then
+        // read the HTTP response head under the caller's outer establishment
+        // budget (which includes `LS_idle_millis` on long polling)
+        // [`docs/spec/02-session-lifecycle.md` §7.2].
+        let mut socket = timeout(self.handshake_timeout, send_post(&endpoint, &target, &body))
             .await
             .map_err(|_| {
                 connect_error(&endpoint.redacted, "stream connection handshake timed out")
             })??;
+        let head = read_head(&mut socket).await?;
         if !is_success(head.code) {
             return Err(connect_error(
                 &endpoint.redacted,
@@ -1169,6 +1243,7 @@ impl Transport for HttpTransport {
             ));
         }
 
+        self.stream_link = used_link;
         self.stream = Some(StreamConn {
             socket,
             framing: head.framing,
@@ -1265,9 +1340,9 @@ impl Transport for HttpTransport {
         // it and surfaces the reply; it never re-encodes.
         let lines = timeout(CONTROL_TIMEOUT, self.control_round_trip(&request))
             .await
-            .map_err(|_| TransportError::Send {
+            .map_err(|_| TransportError::SendUncertain {
                 name: request.name,
-                reason: "control request timed out".to_owned(),
+                reason: "control request timed out; delivery is uncertain".to_owned(),
             })??;
         self.control_lines.extend(lines);
         Ok(())
@@ -1984,6 +2059,212 @@ mod tests {
             matches!(error, TransportError::ConnectionLost { .. }),
             "got {error:?}"
         );
+        server.await.unwrap();
+    }
+
+    // -- Issue #12: response head honors outer idle budget past 30s ----------
+
+    #[tokio::test]
+    async fn test_open_stream_waits_past_handshake_timeout_for_response_head() {
+        let (listener, address) = bind_loopback().await;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            // Withhold the HTTP response head past `handshake_timeout` (50 ms)
+            // — representing a polling server holding the response for
+            // `LS_idle_millis` [`docs/spec/02-session-lifecycle.md` §7.2].
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 23\r\n\r\nCONOK,S1,50000,45000,*\r\n",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            drop(socket);
+        });
+
+        let mut transport = HttpTransport::try_new(format!("http://{address}"), HttpMode::Polling)
+            .unwrap()
+            .with_handshake_timeout(Duration::from_millis(50));
+        let open_result = transport
+            .open_stream(StreamOpen::Create(Box::default()))
+            .await;
+        assert!(
+            open_result.is_ok(),
+            "withheld response head past handshake_timeout must succeed: {open_result:?}"
+        );
+        assert_eq!(
+            transport.next_line().await.unwrap().unwrap(),
+            "CONOK,S1,50000,45000,*"
+        );
+        server.await.unwrap();
+    }
+
+    // -- Issue #16: wildcard control link preserves cluster affinity ---------
+
+    #[tokio::test]
+    async fn test_wildcard_control_link_after_rebind_preserves_cluster_affinity() {
+        let (listener_a, addr_a) = bind_loopback().await;
+        let (listener_b, addr_b) = bind_loopback().await;
+
+        let server_a = tokio::spawn(async move {
+            let (mut socket, _) = listener_a.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            let body = format!("CONOK,S1,50000,5000,{addr_b}\r\nLOOP,0\r\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let server_b = tokio::spawn(async move {
+            // First connection to B: rebound stream returning `*`.
+            let (mut s1, _) = listener_b.accept().await.unwrap();
+            let _ = read_request(&mut s1).await;
+            let body = "CONOK,S1,50000,5000,*\r\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s1.write_all(response.as_bytes()).await.unwrap();
+
+            // Second connection to B: control request MUST still target B!
+            let (mut s2, _) = listener_b.accept().await.unwrap();
+            let _ = read_request(&mut s2).await;
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nREQOK,1\r\n")
+                .await
+                .unwrap();
+        });
+
+        let mut transport =
+            HttpTransport::try_new(format!("http://{addr_a}"), HttpMode::Streaming).unwrap();
+        transport
+            .open_stream(StreamOpen::Create(Box::default()))
+            .await
+            .unwrap();
+        transport.set_control_link(Some(&addr_b.to_string()));
+
+        // Rebind onto B; server B replies with `*` (`Some("*")`).
+        transport
+            .open_stream(StreamOpen::Bind(Box::new(
+                crate::protocol::request::BindSession {
+                    session: Some("S1".to_owned()),
+                    recovery_from: None,
+                    content_length: None,
+                    connection: crate::protocol::request::ConnectionMode::Streaming {
+                        keepalive_millis: None,
+                        inactivity_millis: None,
+                        send_sync: None,
+                    },
+                    reduce_head: None,
+                },
+            )))
+            .await
+            .unwrap();
+        transport.set_control_link(Some(CONTROL_LINK_SAME));
+        assert_eq!(
+            transport.control_link.as_deref(),
+            Some(addr_b.to_string().as_str()),
+            "wildcard `*` must keep cluster affinity to node B"
+        );
+
+        // Control request goes to node B, not back to node A.
+        transport
+            .send_control(EncodedRequest {
+                name: "control",
+                path: "/lightstreamer/control.txt",
+                parameters: "LS_reqId=1&LS_op=delete&LS_subId=1".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        // Explicit `None` resets both links back to A.
+        transport.set_control_link(None);
+        assert_eq!(transport.control_link, None);
+        assert_eq!(transport.stream_link, None);
+
+        server_a.await.unwrap();
+        server_b.await.unwrap();
+    }
+
+    // -- Issue #17: incomplete HTTP control responses & uncertain delivery ---
+
+    #[tokio::test]
+    async fn test_incomplete_and_dropped_http_control_responses_are_uncertain() {
+        let cases: &[(&str, &[u8])] = &[
+            (
+                "empty fixed-length body",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "truncated Content-Length body",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nREQOK,1\r\n",
+            ),
+            (
+                "missing terminating chunk",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nREQOK,1\r\n\r\n",
+            ),
+            ("dropped before response headers after full POST", b""),
+        ];
+
+        for &(label, raw_response) in cases {
+            let (listener, address) = bind_loopback().await;
+            let raw = raw_response.to_vec();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = read_request(&mut socket).await;
+                if !raw.is_empty() {
+                    socket.write_all(&raw).await.unwrap();
+                    socket.flush().await.unwrap();
+                }
+                drop(socket);
+            });
+
+            let mut transport =
+                HttpTransport::try_new(format!("http://{address}"), HttpMode::Streaming).unwrap();
+            let err = transport
+                .send_control(EncodedRequest {
+                    name: "msg",
+                    path: "/lightstreamer/msg.txt",
+                    parameters: "LS_reqId=1&LS_message=hi".to_owned(),
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TransportError::SendUncertain { name: "msg", .. }),
+                "case `{label}` must be SendUncertain, got {err:?}"
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_complete_close_delimited_control_response_succeeds() {
+        let (listener, address) = bind_loopback().await;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nREQOK,1\r\n")
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            drop(socket);
+        });
+
+        let mut transport =
+            HttpTransport::try_new(format!("http://{address}"), HttpMode::Streaming).unwrap();
+        transport
+            .send_control(EncodedRequest {
+                name: "control",
+                path: "/lightstreamer/control.txt",
+                parameters: "LS_reqId=1".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(transport.next_line().await.unwrap().unwrap(), "REQOK,1");
         server.await.unwrap();
     }
 }

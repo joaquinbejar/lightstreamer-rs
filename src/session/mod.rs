@@ -774,6 +774,30 @@ pub(crate) enum ControlOutcome {
         /// What went wrong. Never contains a credential.
         reason: String,
     },
+    /// The request failed after bytes may have reached the server (for
+    /// example, a write timeout, dropped response headers, or truncated HTTP
+    /// control body), so whether the server processed it is unknown
+    /// [`docs/spec/03-requests.md` §§12, 13; `docs/spec/01-foundations.md` §6.1].
+    Uncertain {
+        /// What went wrong. Never contains a credential.
+        reason: String,
+    },
+}
+
+/// Internal result of [`SessionDriver::dispatch`], distinguishing definite
+/// non-delivery from an uncertain outcome after bytes may have been written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DispatchOutcome {
+    Sent,
+    NotSent,
+    Uncertain(String),
+}
+
+impl DispatchOutcome {
+    #[must_use]
+    const fn is_sent(&self) -> bool {
+        matches!(self, Self::Sent)
+    }
 }
 
 /// What became of one message sent with `msg`
@@ -1617,14 +1641,14 @@ pub(crate) fn connect_configured(
     let address = config.address().as_str().to_owned();
     let transport = match choice {
         crate::config::Transport::WebSocket => {
-            AnyTransport::WebSocket(WsTransport::try_new(address)?)
+            AnyTransport::WebSocket(Box::new(WsTransport::try_new(address)?))
         }
-        crate::config::Transport::HttpStreaming => {
-            AnyTransport::Http(HttpTransport::try_new(address, HttpMode::Streaming)?)
-        }
-        crate::config::Transport::HttpPolling => {
-            AnyTransport::Http(HttpTransport::try_new(address, HttpMode::Polling)?)
-        }
+        crate::config::Transport::HttpStreaming => AnyTransport::Http(Box::new(
+            HttpTransport::try_new(address, HttpMode::Streaming)?,
+        )),
+        crate::config::Transport::HttpPolling => AnyTransport::Http(Box::new(
+            HttpTransport::try_new(address, HttpMode::Polling)?,
+        )),
     };
 
     let mut options = SessionOptions::from_client_config(config);
@@ -2056,10 +2080,23 @@ impl<T: Transport> SessionDriver<T> {
             // later received on the original connection" [ibid. §5.1] — so the
             // wedged socket is torn down here rather than left to be collected
             // whenever the transport happens to replace it.
-            if !reason.is_clean_loop()
-                && let Err(error) = self.transport.close().await
-            {
-                tracing::debug!(%error, "closing the failed stream connection");
+            if !reason.is_clean_loop() {
+                let transport = &mut self.transport;
+                let stop = &mut self.stop;
+                tokio::select! {
+                    biased;
+                    () = stopped(stop) => {
+                        return SessionClosed::ByClient {
+                            destroy_confirmed: false,
+                            cause: None,
+                        };
+                    }
+                    result = transport.close() => {
+                        if let Err(error) = result {
+                            tracing::debug!(%error, "closing the failed stream connection");
+                        }
+                    }
+                }
             }
 
             match self.plan_after(&reason) {
@@ -2074,6 +2111,18 @@ impl<T: Transport> SessionDriver<T> {
                             destroy_confirmed: false,
                             cause: None,
                         };
+                    }
+                    if matches!(reopen.intent, OpenIntent::Create) {
+                        // A brand-new replacement session starts at the
+                        // originally configured address rather than the old
+                        // session's cluster node
+                        // [`docs/spec/02-session-lifecycle.md` §3.1].
+                        self.transport.set_control_link(None);
+                    } else if matches!(reopen.intent, OpenIntent::Rebind)
+                        && reopen.delay.is_zero()
+                        && let Some(closed) = self.drain_ready_commands().await
+                    {
+                        return closed;
                     }
                     tracing::debug!(?reason, delay = ?reopen.delay, intent = ?reopen.intent, "reopening");
                     next = reopen;
@@ -2124,6 +2173,46 @@ impl<T: Transport> SessionDriver<T> {
             },
             () = stopped(stop) => Opened::Stopped,
         }
+    }
+
+    /// Services any immediately queued commands or stop signal before an
+    /// immediate (zero-delay) reopen.
+    ///
+    /// On HTTP long polling a server can return `CONOK` and `LOOP,0` in the
+    /// same buffered response body [`docs/spec/02-session-lifecycle.md` §7.1].
+    /// Without draining ready commands between clean rebinds, repeated short
+    /// polls can starve queued `Subscribe`, `SendMessage`, or `Disconnect`
+    /// commands indefinitely.
+    async fn drain_ready_commands(&mut self) -> Option<SessionClosed> {
+        if *self.stop.borrow_and_update() {
+            return Some(SessionClosed::ByClient {
+                destroy_confirmed: false,
+                cause: None,
+            });
+        }
+        for _ in 0..MAX_LINES_PER_TURN {
+            match self.commands.try_recv() {
+                Ok(command) => match self.on_command(command).await {
+                    Flow::Closed(closed) => return Some(closed),
+                    Flow::Continue | Flow::Unbind(_) => {
+                        if self.stopping {
+                            return Some(SessionClosed::ByClient {
+                                destroy_confirmed: false,
+                                cause: None,
+                            });
+                        }
+                    }
+                },
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    return Some(SessionClosed::ByClient {
+                        destroy_confirmed: false,
+                        cause: None,
+                    });
+                }
+            }
+        }
+        None
     }
 
     /// Waits out a reconnection delay while still serving commands, so a
@@ -2661,7 +2750,13 @@ impl<T: Transport> SessionDriver<T> {
         // stream connection to rebind to a session, the streaming activity…
         // will switch to the 'control link'"; the literal `*` means keep using
         // the current address [`docs/spec/02-session-lifecycle.md` §3.1].
-        self.transport.set_control_link(control_link.as_deref());
+        // Redirect subsequent rebinds and control requests. A `None` here
+        // means the server sent the wildcard `*` ("same address to which it
+        // opened this stream connection"), so pass `Some("*")` rather than
+        // `None` to preserve cluster affinity on rebound streams
+        // [`docs/spec/02-session-lifecycle.md` §3.1, p. 27].
+        self.transport
+            .set_control_link(Some(control_link.as_deref().unwrap_or("*")));
 
         let previous = self.session.take().or_else(|| self.previous_session.take());
         let same_session = previous.as_ref() == Some(&session_id);
@@ -3455,7 +3550,8 @@ impl<T: Transport> SessionDriver<T> {
         };
         let sent = self
             .dispatch(&request, request_id, PendingKind::Destroy)
-            .await;
+            .await
+            .is_sent();
 
         if self.stream_state == StreamState::Bound && sent {
             // Stay in the pump and wait for the `END` that T7 promises, so the
@@ -3537,26 +3633,43 @@ impl<T: Transport> SessionDriver<T> {
             prog,
             expects_outcome,
         };
-        if !self.dispatch(&request, request_id, kind).await {
-            // `dispatch` has already reported the transport or encoding
-            // failure as a `ControlResponse`; it is repeated here on the
-            // message surface so a caller watching only that surface cannot
-            // lose a message silently.
-            self.emit(SessionEvent::Message {
-                progressive: None,
-                sequence,
-                prog,
-                result: MessageResult::NotSent {
-                    reason: "the message request could not be sent".to_owned(),
-                },
-            })
-            .await;
-        } else if expects_outcome && let Some(prog) = prog {
-            self.in_flight_messages.insert(InFlightMessageKey {
-                generation: self.generation,
-                sequence,
-                prog,
-            });
+        match self.dispatch(&request, request_id, kind).await {
+            DispatchOutcome::Sent => {
+                if expects_outcome && let Some(prog) = prog {
+                    self.in_flight_messages.insert(InFlightMessageKey {
+                        generation: self.generation,
+                        sequence,
+                        prog,
+                    });
+                }
+            }
+            DispatchOutcome::NotSent => {
+                // `dispatch` has already reported the transport or encoding
+                // failure as a `ControlResponse`; it is repeated here on the
+                // message surface so a caller watching only that surface cannot
+                // lose a message silently.
+                self.emit(SessionEvent::Message {
+                    progressive: None,
+                    sequence,
+                    prog,
+                    result: MessageResult::NotSent {
+                        reason: "the message request could not be sent".to_owned(),
+                    },
+                })
+                .await;
+            }
+            DispatchOutcome::Uncertain(reason) => {
+                // Bytes may already have reached the server, so report
+                // uncertainty rather than `NotSent` and never replay
+                // [`docs/spec/03-requests.md` §§12, 13].
+                self.emit(SessionEvent::Message {
+                    progressive: None,
+                    sequence,
+                    prog,
+                    result: MessageResult::Uncertain { reason },
+                })
+                .await;
+            }
         }
     }
 
@@ -3716,6 +3829,7 @@ impl<T: Transport> SessionDriver<T> {
         if !self
             .dispatch(&request, request_id, PendingKind::Subscribe(key))
             .await
+            .is_sent()
         {
             // The `add` never reached the server, so the binding recorded a
             // moment ago is a fiction: the subscription would sit in the
@@ -3800,14 +3914,16 @@ impl<T: Transport> SessionDriver<T> {
 
     /// Encodes and sends a control request, recording it for correlation.
     ///
-    /// Returns whether it reached the transport. A failure is surfaced to the
-    /// caller as [`ControlOutcome::NotSent`] rather than swallowed.
+    /// Races the transport write against the stop lane so a stalled socket
+    /// cannot block shutdown, and distinguishes definite non-delivery
+    /// ([`ControlOutcome::NotSent`]) from an uncertain outcome after bytes may
+    /// have been written ([`ControlOutcome::Uncertain`]).
     async fn dispatch<R: TlcpRequest>(
         &mut self,
         request: &R,
         request_id: RequestId,
         kind: PendingKind,
-    ) -> bool {
+    ) -> DispatchOutcome {
         let target = kind.target();
         let parameters = match request.encode_parameters(self.control_kind()) {
             Ok(parameters) => parameters,
@@ -3821,7 +3937,7 @@ impl<T: Transport> SessionDriver<T> {
                     },
                 })
                 .await;
-                return false;
+                return DispatchOutcome::NotSent;
             }
         };
 
@@ -3837,25 +3953,56 @@ impl<T: Transport> SessionDriver<T> {
             path: R::PATH,
             parameters,
         };
-        match self.transport.send_control(encoded).await {
-            Ok(()) => {
+        let send_result = {
+            let transport = &mut self.transport;
+            let stop = &mut self.stop;
+            tokio::select! {
+                biased;
+                () = stopped(stop) => {
+                    self.stopping = true;
+                    None
+                }
+                result = transport.send_control(encoded) => Some(result),
+            }
+        };
+        match send_result {
+            None => {
+                self.pending.remove(request_id.as_str());
+                DispatchOutcome::Uncertain(
+                    "client stopped while sending the control request".to_owned(),
+                )
+            }
+            Some(Ok(())) => {
                 // "any Control Request has the same effect of a Heartbeat"
                 // [`docs/spec/02-session-lifecycle.md` §8.4].
                 self.liveness.on_outbound(Instant::now());
-                true
+                DispatchOutcome::Sent
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 self.pending.remove(request_id.as_str());
-                tracing::warn!(%error, "control request could not be sent");
+                let is_uncertain = matches!(error, TransportError::SendUncertain { .. });
+                let reason = error.to_string();
+                tracing::warn!(%error, uncertain = is_uncertain, "control request failed");
+                let outcome = if is_uncertain {
+                    ControlOutcome::Uncertain {
+                        reason: reason.clone(),
+                    }
+                } else {
+                    ControlOutcome::NotSent {
+                        reason: reason.clone(),
+                    }
+                };
                 self.emit(SessionEvent::ControlResponse {
                     request_id: Some(request_id),
                     target,
-                    outcome: ControlOutcome::NotSent {
-                        reason: error.to_string(),
-                    },
+                    outcome,
                 })
                 .await;
-                false
+                if is_uncertain {
+                    DispatchOutcome::Uncertain(reason)
+                } else {
+                    DispatchOutcome::NotSent
+                }
             }
         }
     }
@@ -3889,9 +4036,27 @@ impl<T: Transport> SessionDriver<T> {
                     path: Heartbeat::PATH,
                     parameters,
                 };
-                match self.transport.send_control(encoded).await {
-                    Ok(()) => None,
-                    Err(error) => Some(error.to_string()),
+                let send_result = {
+                    let transport = &mut self.transport;
+                    let stop = &mut self.stop;
+                    tokio::select! {
+                        biased;
+                        () = stopped(stop) => {
+                            self.stopping = true;
+                            None
+                        }
+                        result = transport.send_control(encoded) => Some(result),
+                    }
+                };
+                match send_result {
+                    None => {
+                        return Flow::Closed(SessionClosed::ByClient {
+                            destroy_confirmed: false,
+                            cause: None,
+                        });
+                    }
+                    Some(Ok(())) => None,
+                    Some(Err(error)) => Some(error.to_string()),
                 }
             }
             Err(error) => Some(error.to_string()),

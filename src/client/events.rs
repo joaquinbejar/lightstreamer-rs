@@ -821,6 +821,15 @@ pub enum SessionEvent {
         reason: String,
     },
 
+    /// A control request failed after bytes may have reached the server (for
+    /// example, a write timeout, dropped response headers, or truncated HTTP
+    /// control body), so whether the server processed it is unknown
+    /// [`docs/spec/03-requests.md` §§12, 13; `docs/spec/01-foundations.md` §6.1].
+    RequestOutcomeUncertain {
+        /// Why the outcome could not be established.
+        reason: String,
+    },
+
     /// A line arrived that this client could not parse.
     ///
     /// Never fatal, and deliberately surfaced rather than swallowed: a server
