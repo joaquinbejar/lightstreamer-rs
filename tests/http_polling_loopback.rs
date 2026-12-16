@@ -321,3 +321,103 @@ async fn http_polling_services_queued_subscribe_between_immediate_polls() {
         .expect("disconnect must complete within bounded time");
     server.abort();
 }
+
+/// Issue #11 (message path): a message queued during immediate HTTP polls
+/// (`CONOK` + `LOOP,0`) must be dispatched on HTTP's separate control
+/// connection while the session is alive between polls, and deliver `MSGDONE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_polling_delivers_message_queued_between_immediate_polls() {
+    use lightstreamer_rs::{Message, MessageResult, SessionEvent};
+    use std::num::NonZeroU32;
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let address: SocketAddr = listener.local_addr().expect("local addr");
+    let msg_seen = Arc::new(AtomicBool::new(false));
+    let msg_done_sent = Arc::new(AtomicBool::new(false));
+    let msg_count = Arc::new(AtomicUsize::new(0));
+
+    let msg_seen_srv = Arc::clone(&msg_seen);
+    let msg_done_srv = Arc::clone(&msg_done_sent);
+    let msg_count_srv = Arc::clone(&msg_count);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let msg_seen = Arc::clone(&msg_seen_srv);
+            let msg_done = Arc::clone(&msg_done_srv);
+            let msg_count = Arc::clone(&msg_count_srv);
+            tokio::spawn(async move {
+                let request = read_request(&mut socket).await;
+                let path = request.lines().next().unwrap_or_default();
+                if path.contains("create_session") {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    write_fixed(&mut socket, "CONOK,S1,50000,5000,*\r\nLOOP,0\r\n").await;
+                } else if path.contains("bind_session") {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if msg_seen.load(Ordering::SeqCst) && !msg_done.swap(true, Ordering::SeqCst) {
+                        write_fixed(
+                            &mut socket,
+                            "CONOK,S1,50000,5000,*\r\nMSGDONE,*,1,accepted\r\nLOOP,0\r\n",
+                        )
+                        .await;
+                    } else {
+                        write_fixed(&mut socket, "CONOK,S1,50000,5000,*\r\nLOOP,0\r\n").await;
+                    }
+                } else if path.contains("msg") {
+                    msg_count.fetch_add(1, Ordering::SeqCst);
+                    msg_seen.store(true, Ordering::SeqCst);
+                    write_fixed(&mut socket, &format!("REQOK,{}\r\n", request_id(&request))).await;
+                } else {
+                    write_fixed(&mut socket, &format!("REQOK,{}\r\n", request_id(&request))).await;
+                }
+            });
+        }
+    });
+
+    let config = ClientConfig::builder(
+        ServerAddress::try_new(format!("http://{address}")).expect("valid address"),
+    )
+    .with_transport(Transport::HttpPolling)
+    .build()
+    .expect("valid config");
+
+    let (client, mut events) =
+        tokio::time::timeout(Duration::from_secs(5), Client::connect(config))
+            .await
+            .expect("connect must not hang")
+            .expect("connect must succeed");
+
+    client
+        .send_message(Message::new("PING", NonZeroU32::MIN))
+        .await
+        .expect("message queued");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = events.next().await {
+            if let SessionEvent::Message(outcome) = event {
+                return Some(outcome);
+            }
+        }
+        None
+    })
+    .await
+    .expect("message outcome must arrive within bounded time")
+    .expect("session stream must yield message outcome");
+
+    assert!(
+        matches!(outcome.result, MessageResult::Delivered { ref response } if response == "accepted"),
+        "expected Delivered(accepted), got {:?}",
+        outcome.result
+    );
+    assert_eq!(msg_count.load(Ordering::SeqCst), 1);
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect())
+        .await
+        .expect("disconnect must complete within bounded time");
+    server.abort();
+}
