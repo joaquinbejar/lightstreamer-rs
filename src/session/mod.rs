@@ -1037,6 +1037,23 @@ pub(crate) enum SessionCommand {
 
 /// The caller's end of the session. Cheap to clone; the driver stops when the
 /// last clone is dropped.
+/// Atomically allocates the next monotonic identifier from `counter` without
+/// wrapping, returning `None` once the counter reaches `u64::MAX`.
+///
+/// Uses a `compare_exchange_weak` loop instead of `AtomicU64::fetch_update`
+/// so it compiles cleanly without deprecation warnings on newer toolchains
+/// while remaining compatible with the declared MSRV (Rust 1.88).
+pub(crate) fn allocate_monotonic_id(counter: &AtomicU64) -> Option<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(current),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SessionHandle {
     commands: mpsc::Sender<SessionCommand>,
@@ -1060,26 +1077,11 @@ impl SessionHandle {
     /// [`SessionError::Exhausted`] if the 64-bit key space ran out. Keys are
     /// never reused, so this is reported rather than wrapped.
     pub(crate) fn allocate_key(&self) -> Result<SubscriptionKey, SessionError> {
-        // Uses a `compare_exchange_weak` loop instead of `AtomicU64::fetch_update`
-        // so it compiles cleanly without deprecation warnings on newer toolchains
-        // while remaining compatible with the declared MSRV (Rust 1.88).
-        let mut current = self.next_key.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = current.checked_add(1) else {
-                return Err(SessionError::Exhausted {
-                    what: "subscription key",
-                });
-            };
-            match self.next_key.compare_exchange_weak(
-                current,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(SubscriptionKey(current)),
-                Err(observed) => current = observed,
-            }
-        }
+        allocate_monotonic_id(&self.next_key)
+            .map(SubscriptionKey)
+            .ok_or(SessionError::Exhausted {
+                what: "subscription key",
+            })
     }
 
     /// Requests a subscription under a key already allocated by

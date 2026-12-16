@@ -54,7 +54,7 @@ fn run_package_check_with_stub(script_body: &str) -> Output {
 
 #[test]
 fn test_package_check_fails_when_cargo_listing_exits_nonzero() {
-    let output = run_package_check_with_stub("exit 17");
+    let output = run_package_check_with_stub("printf 'Cargo.toml\\nsrc/lib.rs\\n'; exit 17");
     assert!(
         !output.status.success(),
         "expected package-check to fail when cargo exits 17; stdout={:?} stderr={:?}",
