@@ -449,18 +449,23 @@ impl Client {
         // than a `Deferred` on a stream that never activates.
         subscription.validate()?;
 
+        // Reserve a slot in the bounded session command queue BEFORE
+        // allocating a key or registering a route with the router. If the
+        // caller cancels or times out while waiting for queue space, nothing
+        // has been registered and no orphaned route can leak
+        // [`docs/spec/03-requests.md` §6].
+        let permit = self
+            .handle
+            .reserve_subscribe()
+            .await
+            .map_err(|_| Error::Disconnected)?;
+
         let (events_tx, events_rx) = mpsc::channel(self.update_capacity.get());
         // The key is allocated, and everything it names registered, *before*
         // the request that could produce a notification for it is queued. The
-        // other order leaves a window in which an immediate `SUBOK`, an early
-        // update, or a `REQERR` refusing the subscription outright arrives with
-        // nowhere to go [`docs/spec/03-requests.md` §13] — and a refusal that
-        // lands in that window would leave the caller holding a stream that
-        // never receives its own terminal event.
-        //
-        // The router's channel is unbounded, so this cannot block and cannot
-        // fail while the router lives, and the router takes its commands ahead
-        // of session events.
+        // router's channel is unbounded, so this cannot block and cannot fail
+        // while the router lives, and the router takes its commands ahead of
+        // session events.
         let key = self
             .handle
             .allocate_key()
@@ -475,17 +480,8 @@ impl Client {
             })
             .map_err(|_| Error::Disconnected)?;
 
-        if let Err(error) = self
-            .handle
-            .subscribe_with_key(key, subscription.into_spec())
-            .await
-        {
-            // Nothing was subscribed, so nothing is unsubscribed: the
-            // registration is simply undone.
-            tracing::debug!(id = id.get(), %error, "the subscription could not be queued");
-            let _ = self.router.send(RouterCommand::Unregister { id });
-            return Err(Error::Disconnected);
-        }
+        // Synchronous and infallible: the slot was already reserved above.
+        permit.send(key, subscription.into_spec());
 
         tracing::debug!(id = id.get(), "subscribed");
         Ok(Updates::new(id, events_rx, self.router.clone()))
@@ -1308,7 +1304,7 @@ mod tests {
     /// tests are about the fan-out, so they start where the router does.
     fn data(id: SubscriptionId, event: WireSubscriptionEvent) -> WireEvent {
         WireEvent::Subscription {
-            progressive: 1,
+            progressive: Some(1),
             key: id.key(),
             outcome: Box::new(Ok(event)),
         }
@@ -1317,7 +1313,7 @@ mod tests {
     /// A line the session could not reconcile with this subscription's state.
     fn undecodable(id: SubscriptionId, error: SubscriptionError) -> WireEvent {
         WireEvent::Subscription {
-            progressive: 1,
+            progressive: Some(1),
             key: id.key(),
             outcome: Box::new(Err(error)),
         }
@@ -1786,13 +1782,12 @@ mod tests {
             "the submission is blocked, which is the window under test"
         );
         assert!(
-            matches!(router_rx.try_recv(), Ok(RouterCommand::Register { .. })),
-            "the stream is registered before the request is submitted"
+            router_rx.try_recv().is_err(),
+            "no route is registered until a session queue slot is reserved"
         );
 
-        // Now make the submission fail outright: the registration must be
-        // rolled back, and no unsubscription asked for, because nothing was
-        // ever subscribed.
+        // Now make the submission fail outright: no registration was ever
+        // recorded, so nothing can leak even if the future is dropped or fails.
         drop((driver, session_events, handle));
         assert!(
             !tokio::time::timeout(Duration::from_secs(5), subscribing)
@@ -1802,8 +1797,8 @@ mod tests {
             "a subscription that could not be submitted is an error"
         );
         assert!(
-            matches!(router_rx.try_recv(), Ok(RouterCommand::Unregister { .. })),
-            "the registration is rolled back, not left behind"
+            router_rx.try_recv().is_err(),
+            "no registration is left behind in the router"
         );
     }
 
@@ -2064,5 +2059,58 @@ mod tests {
             .expect("activated event arrives")
             .expect("updates stream still open");
         assert!(matches!(sub_event, SubscriptionEvent::Activated { .. }));
+    }
+
+    // -- Issue #19: cancelled subscribe leaves no orphaned router route ------
+
+    #[tokio::test]
+    async fn test_cancelled_subscribe_on_full_session_queue_registers_no_route() {
+        // Fill the session command channel (`capacity = 1`) with an unread
+        // command so `Client::subscribe` blocks awaiting queue space, then
+        // cancel it via a short timeout. No `RouterCommand::Register` may be
+        // sent to the router.
+        let (router_tx, mut router_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+
+        // Fill the 1-slot command channel.
+        assert!(
+            cmd_tx
+                .try_send(crate::session::SessionCommand::Shutdown)
+                .is_ok()
+        );
+
+        let handle = SessionHandle::from_parts(
+            cmd_tx,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            std::sync::Arc::new(stop_tx),
+        );
+        let (alive_tx, _alive_rx) = mpsc::channel(1);
+        let client = Client {
+            id: ClientId::allocate().expect("client id"),
+            handle,
+            router: router_tx,
+            tasks: Vec::new(),
+            update_capacity: std::num::NonZeroUsize::MIN,
+            shutdown_timeout: Duration::from_secs(1),
+            stop_on_drop: true,
+            _alive: alive_tx,
+        };
+
+        let sub = Subscription::new(
+            SubscriptionMode::Merge,
+            ItemGroup::from_items(["item1"]).expect("valid item"),
+            FieldSchema::from_fields(["price"]).expect("valid field"),
+        );
+
+        let result = tokio::time::timeout(Duration::from_millis(20), client.subscribe(sub)).await;
+        assert!(
+            result.is_err(),
+            "subscribe must wait on the full command queue"
+        );
+        assert!(
+            router_rx.try_recv().is_err(),
+            "a cancelled subscribe must not leave an orphaned registration in the router"
+        );
     }
 }

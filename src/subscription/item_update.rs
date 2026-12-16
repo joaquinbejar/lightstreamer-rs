@@ -514,8 +514,20 @@ impl ItemUpdate {
         item: usize,
         kind: UpdateKind,
         values: Vec<Option<String>>,
-        changed: Vec<usize>,
+        mut changed: Vec<usize>,
     ) -> Self {
+        let field_count = values.len();
+        // Maintain the invariant that `changed` is strictly ascending and
+        // within `0..values.len()`, so `is_field_changed` can use O(1) full-
+        // snapshot and O(log k) binary-search lookups without extra memory
+        // [`docs/spec/04-notifications.md` §2.3].
+        if !changed.windows(2).all(|pair| pair.first() < pair.get(1))
+            || changed.last().is_some_and(|&idx| idx >= field_count)
+        {
+            changed.retain(|&idx| idx < field_count);
+            changed.sort_unstable();
+            changed.dedup();
+        }
         Self {
             schema,
             item,
@@ -691,11 +703,19 @@ impl ItemUpdate {
 
     /// Whether this update carried a token for the field at `position`
     /// (**1-based**).
+    ///
+    /// Runs in O(1) when every field changed (such as a full snapshot) and
+    /// O(log k) via binary search otherwise, with zero additional memory.
     #[must_use]
+    #[inline]
     pub fn is_field_changed(&self, position: usize) -> bool {
-        position
-            .checked_sub(1)
-            .is_some_and(|index| self.changed.contains(&index))
+        position.checked_sub(1).is_some_and(|index| {
+            if self.changed.len() == self.values.len() {
+                index < self.values.len()
+            } else {
+                self.changed.binary_search(&index).is_ok()
+            }
+        })
     }
 
     /// Whether this update carried a token for the field the caller declared as
@@ -1338,5 +1358,54 @@ mod tests {
         assert!(!live.is_snapshot());
         assert_eq!(live.item_index(), 2);
         assert_eq!(live.item_name(), "item2");
+    }
+
+    // -- Issue #24: indexed changed-field lookup -----------------------------
+
+    #[test]
+    fn test_is_field_changed_matches_linear_lookup_for_sparse_and_wide_snapshots() {
+        for width in [4usize, 16, 64, 256, 2048] {
+            let schema = Arc::new(SubscriptionSchema::new(1, width, &[], &[], None));
+            let values: Vec<Option<String>> = (0..width).map(|i| Some(i.to_string())).collect();
+
+            // Full snapshot (all fields changed).
+            let full_changed: Vec<usize> = (0..width).collect();
+            let full = ItemUpdate::new(
+                Arc::clone(&schema),
+                0,
+                UpdateKind::Snapshot,
+                values.clone(),
+                full_changed,
+            );
+            assert!(!full.is_field_changed(0));
+            assert!(!full.is_field_changed(width + 1));
+            for pos in 1..=width {
+                assert!(full.is_field_changed(pos));
+            }
+            assert_eq!(full.fields().filter(Field::is_changed).count(), width);
+
+            // Sparse update (every 7th field, passed unsorted with duplicates to
+            // verify normalization in `ItemUpdate::new`).
+            let mut sparse_changed: Vec<usize> = (0..width).step_by(7).collect();
+            sparse_changed.reverse();
+            if let Some(&first) = sparse_changed.first() {
+                sparse_changed.push(first);
+            }
+            let expected: Vec<usize> = (0..width).step_by(7).collect();
+            let sparse = ItemUpdate::new(schema, 0, UpdateKind::RealTime, values, sparse_changed);
+            assert!(!sparse.is_field_changed(0));
+            assert!(!sparse.is_field_changed(width + 1));
+            for pos in 1..=width {
+                assert_eq!(
+                    sparse.is_field_changed(pos),
+                    expected.contains(&(pos - 1)),
+                    "mismatch at width={width} pos={pos}"
+                );
+            }
+            assert_eq!(
+                sparse.fields().filter(Field::is_changed).count(),
+                expected.len()
+            );
+        }
     }
 }

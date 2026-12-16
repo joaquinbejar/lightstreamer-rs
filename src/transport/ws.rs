@@ -274,7 +274,6 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// closes the underlying connection; it cannot perform the closing handshake
 /// from `Drop`, which is why callers should reach [`Transport::close`] on the
 /// ordered shutdown path.
-#[derive(Debug)]
 pub(crate) struct WsTransport {
     /// The configured server address, scheme included.
     address: String,
@@ -299,6 +298,17 @@ pub(crate) struct WsTransport {
     write_timeout: Duration,
     /// Per-close ceiling for the closing handshake.
     close_timeout: Duration,
+}
+
+impl std::fmt::Debug for WsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsTransport")
+            .field("target", &redact(&self.address))
+            .field("control_link", &self.control_link.as_deref().map(redact))
+            .field("stream_link", &self.stream_link.as_deref().map(redact))
+            .field("socket_open", &self.socket.is_some())
+            .finish()
+    }
 }
 
 impl WsTransport {
@@ -570,6 +580,8 @@ impl Transport for WsTransport {
         tracing::debug!(
             control_link = self
                 .control_link
+                .as_deref()
+                .map(redact)
                 .as_deref()
                 .unwrap_or("<configured address>"),
             "control link recorded; applies to the next websocket established"

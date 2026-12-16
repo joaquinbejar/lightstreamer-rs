@@ -88,15 +88,6 @@ pub(crate) enum RouterCommand {
         events: mpsc::Sender<SubscriptionEvent>,
     },
 
-    /// The registration could not be turned into a request: undo it.
-    ///
-    /// Unlike [`RouterCommand::StreamDropped`] this asks for **no**
-    /// unsubscription — nothing was ever subscribed.
-    Unregister {
-        /// Which subscription.
-        id: SubscriptionId,
-    },
-
     /// The caller dropped an [`Updates`](crate::Updates) stream, which means
     /// unsubscribe.
     StreamDropped {
@@ -239,11 +230,6 @@ impl Router {
         match command {
             RouterCommand::Register { id, events } => {
                 self.subscriptions.insert(id.key(), Registered { events });
-            }
-
-            RouterCommand::Unregister { id } => {
-                self.subscriptions.remove(&id.key());
-                tracing::debug!(id = id.get(), "registration rolled back");
             }
 
             // Unconditional, and deliberately not predicated on the removal

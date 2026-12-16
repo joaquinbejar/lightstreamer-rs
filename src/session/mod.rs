@@ -180,7 +180,7 @@ pub(crate) enum SessionError {
 /// transcripts show the identical id across a rebind and a recovery, and a
 /// different one after a destroy [`docs/spec/02-session-lifecycle.md` §10, F7,
 /// F8, F9].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SessionId(String);
 
 impl SessionId {
@@ -199,9 +199,15 @@ impl SessionId {
     }
 }
 
+impl std::fmt::Debug for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::REDACTED)
+    }
+}
+
 impl std::fmt::Display for SessionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(crate::REDACTED)
     }
 }
 
@@ -959,8 +965,10 @@ pub(crate) enum SessionEvent {
     Subscription {
         /// This notification's 1-based position in the session's data-
         /// notification count — the number `LS_recovery_from` would carry if
-        /// the connection broke right after it.
-        progressive: u64,
+        /// the connection broke right after it — or `None` when the event was
+        /// synthesized locally (for example, finishing an unsubscribe stream
+        /// when no server `UNSUB` can arrive).
+        progressive: Option<u64>,
         /// Which subscription it belongs to.
         key: SubscriptionKey,
         /// What it meant, or why it could not be reconciled with what the
@@ -1118,6 +1126,25 @@ impl SessionHandle {
             })
     }
 
+    /// Reserves a slot in the bounded session command queue for a subscription
+    /// request.
+    ///
+    /// Calling this **before** registering the route with the router ensures
+    /// that if the caller cancels or times out while waiting for queue space,
+    /// no orphaned route is left behind [`docs/spec/03-requests.md` §6].
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Stopped`] if the driver has already stopped.
+    pub(crate) async fn reserve_subscribe(&self) -> Result<SubscribePermit<'_>, SessionError> {
+        let permit = self
+            .commands
+            .reserve()
+            .await
+            .map_err(|_| SessionError::Stopped)?;
+        Ok(SubscribePermit { permit })
+    }
+
     /// Requests a subscription under a key already allocated by
     /// [`SessionHandle::allocate_key`].
     ///
@@ -1246,11 +1273,41 @@ impl SessionHandle {
         self.send(SessionCommand::Shutdown).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        commands: mpsc::Sender<SessionCommand>,
+        next_key: Arc<AtomicU64>,
+        stop: Arc<watch::Sender<bool>>,
+    ) -> Self {
+        Self {
+            commands,
+            next_key,
+            stop,
+        }
+    }
+
     async fn send(&self, command: SessionCommand) -> Result<(), SessionError> {
         self.commands
             .send(command)
             .await
             .map_err(|_| SessionError::Stopped)
+    }
+}
+
+/// A reserved slot in the bounded session command queue for a single
+/// [`SessionCommand::Subscribe`] submission.
+pub(crate) struct SubscribePermit<'a> {
+    permit: mpsc::Permit<'a, SessionCommand>,
+}
+
+impl SubscribePermit<'_> {
+    /// Commits the subscription request into the reserved slot synchronously
+    /// and infallibly.
+    pub(crate) fn send(self, key: SubscriptionKey, spec: SubscriptionSpec) {
+        self.permit.send(SessionCommand::Subscribe {
+            key,
+            spec: Box::new(spec),
+        });
     }
 }
 
@@ -1415,11 +1472,21 @@ impl Registry {
     /// old one. Subscription ids restart at 1 in the new session
     /// [`docs/spec/02-session-lifecycle.md` §9.5].
     ///
-    /// Entries that were being removed are dropped outright: the new session
-    /// never had them, so there is nothing left to delete.
-    fn reset_for_new_session(&mut self) {
-        self.entries
-            .retain(|_, entry| entry.state != SubscriptionState::Removing);
+    /// Entries that were being removed are dropped outright and their keys are
+    /// returned so the driver can emit a terminal `Unsubscribed` event to each
+    /// retained stream: the new session never had them, so no server `UNSUB`
+    /// can ever arrive [`docs/spec/03-requests.md` §7;
+    /// `docs/spec/04-notifications.md` §3.4].
+    fn reset_for_new_session(&mut self) -> Vec<SubscriptionKey> {
+        let mut removed = Vec::new();
+        self.entries.retain(|key, entry| {
+            if entry.state == SubscriptionState::Removing {
+                removed.push(*key);
+                false
+            } else {
+                true
+            }
+        });
         for entry in self.entries.values_mut() {
             entry.wire = None;
             entry.state = SubscriptionState::Pending;
@@ -1433,6 +1500,7 @@ impl Registry {
         }
         self.by_sub_id.clear();
         self.next_sub_id = 1;
+        removed
     }
 
     /// Allocates the next `LS_subId`, or `None` if the session has somehow
@@ -2779,8 +2847,7 @@ impl<T: Transport> SessionDriver<T> {
             // carrying them into a different one would corrupt both.
             (OpenIntent::Rebind | OpenIntent::Recover { .. }, false) => {
                 tracing::warn!(
-                    old = %previous.as_ref().map_or("<none>", SessionId::as_str),
-                    new = %session_id,
+                    generation = self.generation,
                     "bind returned a different session id; treating it as a new session"
                 );
                 BindKind::Recreated { previous }
@@ -2796,15 +2863,21 @@ impl<T: Transport> SessionDriver<T> {
         // A new session restarts the progressive at zero and the `LS_subId`
         // space at 1 [`docs/spec/02-session-lifecycle.md` §9.5].
         let fresh = matches!(kind, BindKind::Created | BindKind::Recreated { .. });
+        let mut finished_removals = Vec::new();
         if fresh {
             self.progressive = 0;
             self.skip_remaining = 0;
-            self.registry.reset_for_new_session();
+            finished_removals = self.registry.reset_for_new_session();
             self.generation = self.generation.saturating_add(1);
             self.retire_stale_pending().await;
         }
 
-        tracing::info!(session = %session_id, ?kind, ?keep_alive, "session bound");
+        tracing::info!(
+            generation = self.generation,
+            ?kind,
+            ?keep_alive,
+            "session bound"
+        );
         self.emit(SessionEvent::Bound(Box::new(BoundInfo {
             session_id,
             kind,
@@ -2813,6 +2886,18 @@ impl<T: Transport> SessionDriver<T> {
             control_link,
         })))
         .await;
+
+        // Finish any subscription streams that were awaiting `UNSUB` when the
+        // old session was replaced; no server `UNSUB` can ever arrive for them
+        // [`docs/spec/03-requests.md` §7; `docs/spec/04-notifications.md` §3.4].
+        for key in finished_removals {
+            self.emit(SessionEvent::Subscription {
+                progressive: None,
+                key,
+                outcome: Box::new(Ok(SubscriptionEvent::Unsubscribed)),
+            })
+            .await;
+        }
 
         // On a rebind or a recovery the server preserves every subscription
         // "with all their items and fields", so re-issuing them would create
@@ -3229,12 +3314,12 @@ impl<T: Transport> SessionDriver<T> {
             // A notification this subscription does not care about.
             Ok(None) => None,
             Ok(Some(event)) => Some(SessionEvent::Subscription {
-                progressive,
+                progressive: Some(progressive),
                 key,
                 outcome: Box::new(Ok(event)),
             }),
             Err(error) => Some(SessionEvent::Subscription {
-                progressive,
+                progressive: Some(progressive),
                 key,
                 outcome: Box::new(Err(error)),
             }),
@@ -3684,9 +3769,17 @@ impl<T: Transport> SessionDriver<T> {
             return;
         };
         let Some(sub_id) = entry.wire else {
-            // Never issued on this session, so there is nothing to delete: the
-            // caller simply stops wanting it.
+            // Never issued on this session, so no remote delete is needed and
+            // no server `UNSUB` can ever arrive. Remove it locally and emit
+            // the terminal event so any retained `Updates` stream ends cleanly
+            // [`docs/spec/03-requests.md` §7; `docs/spec/04-notifications.md` §3.4].
             self.registry.entries.remove(&key);
+            self.emit(SessionEvent::Subscription {
+                progressive: None,
+                key,
+                outcome: Box::new(Ok(SubscriptionEvent::Unsubscribed)),
+            })
+            .await;
             return;
         };
         entry.state = SubscriptionState::Removing;
@@ -3695,6 +3788,13 @@ impl<T: Transport> SessionDriver<T> {
             return;
         };
         let Some(request_id) = self.next_request_id() else {
+            if let Some(entry) = self.registry.entries.get_mut(&key) {
+                entry.state = if entry.was_active {
+                    SubscriptionState::Active
+                } else {
+                    SubscriptionState::Pending
+                };
+            }
             self.report_id_exhaustion(ControlTarget::Subscription {
                 key,
                 operation: SubscriptionOperation::Unsubscribe,
@@ -3711,8 +3811,22 @@ impl<T: Transport> SessionDriver<T> {
             // [`docs/spec/03-requests.md` §7.1].
             ack: None,
         };
-        self.dispatch(&request, request_id, PendingKind::Unsubscribe(key))
-            .await;
+        if matches!(
+            self.dispatch(&request, request_id, PendingKind::Unsubscribe(key))
+                .await,
+            DispatchOutcome::NotSent
+        ) {
+            // The delete request never reached the server, so the subscription
+            // is still live there; restore its state so a later session
+            // replacement does not silently discard it.
+            if let Some(entry) = self.registry.entries.get_mut(&key) {
+                entry.state = if entry.was_active {
+                    SubscriptionState::Active
+                } else {
+                    SubscriptionState::Pending
+                };
+            }
+        }
     }
 
     /// Asks the server to change a subscription's frequency ceiling
@@ -4506,7 +4620,7 @@ mod tests {
                 .iter()
                 .filter_map(|event| match event {
                     SessionEvent::Subscription {
-                        progressive,
+                        progressive: Some(progressive),
                         key,
                         outcome,
                     } => Some((*progressive, *key, outcome.as_ref())),
@@ -7404,5 +7518,131 @@ mod tests {
         );
         assert_eq!(activated, 1, "delayed SUBOK must activate the kept binding");
         assert_eq!(updates, 1, "subsequent update must be delivered");
+    }
+
+    // -- Issue #14: SessionId redaction in Debug and Display -----------------
+
+    #[test]
+    fn test_session_id_redacts_in_debug_and_display_but_keeps_wire_as_str() {
+        let secret = "S_SECRET_SESSION_MARKER_999";
+        let id = SessionId::new(secret);
+        assert_eq!(id.as_str(), secret);
+        assert!(!format!("{id:?}").contains(secret));
+        assert!(!format!("{id:#?}").contains(secret));
+        assert!(!format!("{id}").contains(secret));
+        assert_eq!(format!("{id}"), crate::REDACTED);
+
+        let info = BoundInfo {
+            session_id: id.clone(),
+            kind: BindKind::Recreated { previous: Some(id) },
+            keep_alive: Duration::from_secs(5),
+            request_limit_bytes: 50_000,
+            control_link: None,
+        };
+        assert!(!format!("{info:?}").contains(secret));
+        assert!(!format!("{info:#?}").contains(secret));
+    }
+
+    // -- Issue #20: unsubscribe finishes stream when no server UNSUB arrives -
+
+    #[tokio::test(start_paused = true)]
+    async fn test_unsubscribe_of_unissued_subscription_emits_terminal_unsubscribed() {
+        // Subscription is queued and unsubscribed before the first `CONOK`
+        // binds (simulating backoff / unbound state). The driver must remove
+        // it locally, emit `Unsubscribed` with `progressive: None`, and never
+        // send `LS_op=add` when the session binds
+        // [`docs/spec/03-requests.md` §7; `docs/spec/04-notifications.md` §3.4].
+        let first = vec![Step::Fail("initial connect failed")];
+        let second = vec![line(F1_CONOK), line(SERVER_END)];
+
+        let (driver, handle, mut events) = connect(
+            MockTransport::new(websocket(), vec![first, second]),
+            options(),
+        )
+        .expect("valid options");
+        let task = tokio::spawn(driver.run());
+
+        let key = handle.allocate_key().expect("key");
+        handle
+            .subscribe_with_key(key, spec())
+            .await
+            .expect("subscribe queued");
+        handle.unsubscribe(key).await.expect("unsubscribe queued");
+
+        let mut unsubscribed = Vec::new();
+        while let Some(event) = events.recv().await {
+            if let SessionEvent::Subscription {
+                progressive,
+                key: event_key,
+                outcome,
+            } = event
+                && matches!(outcome.as_ref(), Ok(SubscriptionEvent::Unsubscribed))
+            {
+                unsubscribed.push((progressive, event_key));
+            }
+        }
+        let _ = task.await;
+
+        assert_eq!(
+            unsubscribed,
+            vec![(None, key)],
+            "unissued unsubscribe must emit exactly one local Unsubscribed event"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_session_replacement_during_unsubscribe_emits_terminal_unsubscribed() {
+        // Subscribe on S1, activate, send `unsubscribe` (`LS_op=delete`), then
+        // replace the session before `UNSUB` arrives. The replacement must
+        // emit `Unsubscribed` once so the retained `Updates` stream terminates.
+        let first = vec![
+            line(F1_CONOK),
+            Step::AwaitControls(1),
+            line("REQOK,1"),
+            line("SUBOK,1,1,3"),
+            Step::AwaitControls(2),
+            line("END,48,please reconnect"),
+        ];
+        let second = vec![line(F6_CONOK), line(SERVER_END)];
+
+        let outcome = drive(
+            websocket(),
+            options(),
+            vec![first, second],
+            vec![
+                SessionCommand::Subscribe {
+                    key: SubscriptionKey(1),
+                    spec: Box::new(spec()),
+                },
+                SessionCommand::Unsubscribe {
+                    key: SubscriptionKey(1),
+                },
+            ],
+        )
+        .await;
+
+        let unsubs: Vec<(Option<u64>, SubscriptionKey)> = outcome
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Subscription {
+                    progressive,
+                    key,
+                    outcome,
+                } if matches!(outcome.as_ref(), Ok(SubscriptionEvent::Unsubscribed)) => {
+                    Some((*progressive, *key))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(unsubs, vec![(None, SubscriptionKey(1))]);
+        // Must NOT re-add the unsubscribed item on the replacement session.
+        let add_count = outcome
+            .controls()
+            .iter()
+            .filter(|params| params.contains("LS_op=add"))
+            .count();
+        assert_eq!(add_count, 1);
     }
 }
