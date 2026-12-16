@@ -44,6 +44,15 @@ pub use options::{ConnectionOptions, RetryPolicy, Transport};
 /// mistake rather than a client that retries in a loop.
 pub const MAX_TIMING: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
+/// Maximum channel capacity accepted by [`ClientConfigBuilder::build`] for
+/// [`ConnectionOptions::update_capacity`] and
+/// [`ConnectionOptions::session_event_capacity`].
+///
+/// Bounded well below Tokio's internal `Semaphore::MAX_PERMITS` so
+/// `mpsc::channel` can never panic at connection or subscription time, while
+/// keeping backpressure meaningful.
+pub const MAX_CHANNEL_CAPACITY: usize = 65_536;
+
 /// A configuration value that cannot be used as given.
 ///
 /// Every variant names the one thing that is wrong and, where it helps, the
@@ -209,6 +218,17 @@ pub enum ConfigError {
     BufferSizeNeedsMergeOrDistinct {
         /// The mode the subscription was built with.
         mode: &'static str,
+    },
+
+    /// A configured channel capacity exceeds [`MAX_CHANNEL_CAPACITY`].
+    #[error("{field} capacity ({value}) exceeds the maximum supported capacity of {max}")]
+    ChannelCapacityTooLarge {
+        /// Which capacity setting exceeded the bound.
+        field: &'static str,
+        /// The caller-supplied capacity.
+        value: usize,
+        /// The maximum supported capacity ([`MAX_CHANNEL_CAPACITY`]).
+        max: usize,
     },
 
     /// A buffer size was asked for alongside an unfiltered frequency, which
@@ -474,6 +494,12 @@ impl ClientConfigBuilder {
             });
         }
 
+        require_channel_capacity("update_capacity", self.options.update_capacity().get())?;
+        require_channel_capacity(
+            "session_event_capacity",
+            self.options.session_event_capacity().get(),
+        )?;
+
         Ok(ClientConfig {
             address: self.address,
             adapter_set: self.adapter_set,
@@ -503,6 +529,19 @@ fn require_positive(field: &'static str, value: Duration) -> Result<(), ConfigEr
 fn require_within_maximum(field: &'static str, value: Duration) -> Result<(), ConfigError> {
     if value > MAX_TIMING {
         return Err(ConfigError::DurationTooLarge { field });
+    }
+    Ok(())
+}
+
+/// Checks that a configured channel capacity does not exceed
+/// [`MAX_CHANNEL_CAPACITY`].
+fn require_channel_capacity(field: &'static str, value: usize) -> Result<(), ConfigError> {
+    if value > MAX_CHANNEL_CAPACITY {
+        return Err(ConfigError::ChannelCapacityTooLarge {
+            field,
+            value,
+            max: MAX_CHANNEL_CAPACITY,
+        });
     }
     Ok(())
 }
@@ -768,5 +807,62 @@ mod tests {
             .with_options(ConnectionOptions::default().with_retry(retry))
             .build();
         assert!(built.is_ok());
+    }
+
+    // -- Issue #21: channel capacity bounds ----------------------------------
+
+    #[test]
+    fn test_config_validates_channel_capacities_at_build() {
+        use std::num::NonZeroUsize;
+
+        let one = NonZeroUsize::MIN;
+        let max = NonZeroUsize::new(MAX_CHANNEL_CAPACITY);
+        let over = NonZeroUsize::new(MAX_CHANNEL_CAPACITY + 1);
+        let (Some(max), Some(over)) = (max, over) else {
+            panic!("MAX_CHANNEL_CAPACITY must be non-zero");
+        };
+
+        for valid in [one, max] {
+            let built = ClientConfig::builder(address())
+                .with_options(
+                    ConnectionOptions::default()
+                        .with_update_capacity(valid)
+                        .with_session_event_capacity(valid),
+                )
+                .build();
+            assert!(built.is_ok(), "capacity {valid} must be accepted");
+        }
+
+        for invalid in [over, NonZeroUsize::MAX] {
+            let update_err = ClientConfig::builder(address())
+                .with_options(ConnectionOptions::default().with_update_capacity(invalid))
+                .build();
+            assert!(
+                matches!(
+                    update_err,
+                    Err(ConfigError::ChannelCapacityTooLarge {
+                        field: "update_capacity",
+                        value,
+                        max: MAX_CHANNEL_CAPACITY,
+                    }) if value == invalid.get()
+                ),
+                "update_capacity={invalid} got {update_err:?}"
+            );
+
+            let session_err = ClientConfig::builder(address())
+                .with_options(ConnectionOptions::default().with_session_event_capacity(invalid))
+                .build();
+            assert!(
+                matches!(
+                    session_err,
+                    Err(ConfigError::ChannelCapacityTooLarge {
+                        field: "session_event_capacity",
+                        value,
+                        max: MAX_CHANNEL_CAPACITY,
+                    }) if value == invalid.get()
+                ),
+                "session_event_capacity={invalid} got {session_err:?}"
+            );
+        }
     }
 }

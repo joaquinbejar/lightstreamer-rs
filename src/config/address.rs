@@ -217,35 +217,55 @@ fn without_userinfo(address: &str) -> String {
 
 /// Checks the host and the optional port of an authority with no userinfo.
 fn check_authority(authority: &str) -> Result<(), ConfigError> {
-    // An IPv6 literal must be bracketed, which is also what makes the last
-    // `:` unambiguously the port separator.
+    // An IPv6 literal must be bracketed, which is also what makes the trailing
+    // `:` unambiguously the port separator. Zone identifiers (e.g. `%25eth0`)
+    // are deliberately rejected because `std::net::Ipv6Addr` does not accept
+    // them and TLCP endpoints do not carry link-local scope IDs.
     let (host, port) = match authority.strip_prefix('[') {
         Some(bracketed) => match bracketed.split_once(']') {
-            Some((host, after)) => (host, after.strip_prefix(':')),
+            Some((host, after)) => {
+                if host.parse::<std::net::Ipv6Addr>().is_err() {
+                    return Err(ConfigError::InvalidHost {
+                        host: host.to_owned(),
+                    });
+                }
+                let port = if after.is_empty() {
+                    None
+                } else if let Some(port) = after.strip_prefix(':') {
+                    Some(port)
+                } else {
+                    return Err(ConfigError::InvalidHost {
+                        host: authority.to_owned(),
+                    });
+                };
+                (host, port)
+            }
             None => {
                 return Err(ConfigError::InvalidHost {
                     host: authority.to_owned(),
                 });
             }
         },
-        None => match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        },
+        None => {
+            let (host, port) = match authority.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            if host.is_empty()
+                || host.chars().any(|c| {
+                    c.is_whitespace() || c.is_control() || c == '[' || c == ']' || c == '@'
+                })
+                || host.contains(':')
+            {
+                return Err(ConfigError::InvalidHost {
+                    host: host.to_owned(),
+                });
+            }
+            (host, port)
+        }
     };
 
-    let bracketed = authority.starts_with('[');
-    if host.is_empty()
-        || host
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '[' || c == ']' || c == '@')
-        || (!bracketed && host.contains(':'))
-    {
-        return Err(ConfigError::InvalidHost {
-            host: host.to_owned(),
-        });
-    }
-
+    let _ = host;
     if let Some(port) = port
         && !matches!(port.parse::<u16>(), Ok(1..=u16::MAX))
     {
@@ -518,6 +538,64 @@ mod tests {
                 Ok(parsed) => assert_eq!(parsed.as_str(), canonical, "{given}"),
                 Err(error) => panic!("{given} was rejected: {error}"),
             }
+        }
+    }
+
+    // -- Issue #23: bracketed IPv6 authority validation ----------------------
+
+    #[test]
+    fn test_bracketed_ipv6_addresses_accept_valid_forms_and_reject_malformed() {
+        for valid in [
+            "wss://[::1]",
+            "wss://[::1]:443",
+            "wss://[::1]:1",
+            "wss://[::1]:65535",
+            "wss://[::1]/push",
+            "wss://[2001:db8::1]:8443/lightstreamer",
+            "https://[2001:0db8:0000:0000:0000:0000:0000:0001]:443",
+            "wss://[::ffff:192.0.2.128]:443",
+        ] {
+            let parsed = ServerAddress::try_new(valid);
+            assert!(parsed.is_ok(), "{valid} must be accepted, got {parsed:?}");
+            assert_eq!(
+                parsed.ok().map(|a| a.as_str().to_owned()).as_deref(),
+                Some(valid)
+            );
+        }
+
+        for invalid_host in [
+            "wss://[::1]junk",
+            "wss://[::1]443",
+            "wss://[::1]junk/push",
+            "wss://[not-ip]",
+            "wss://[not-ip]/push",
+            "wss://[127.0.0.1]",
+            "wss://[fe80::1%25eth0]",
+            "wss://[]",
+            "wss://[::1",
+        ] {
+            assert!(
+                matches!(
+                    ServerAddress::try_new(invalid_host),
+                    Err(ConfigError::InvalidHost { .. })
+                ),
+                "{invalid_host} must be rejected as InvalidHost"
+            );
+        }
+
+        for invalid_port in [
+            "wss://[::1]:",
+            "wss://[::1]:0",
+            "wss://[::1]:65536",
+            "wss://[::1]:abc",
+        ] {
+            assert!(
+                matches!(
+                    ServerAddress::try_new(invalid_port),
+                    Err(ConfigError::InvalidPort { .. })
+                ),
+                "{invalid_port} must be rejected as InvalidPort"
+            );
         }
     }
 }

@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `MAX_CHANNEL_CAPACITY` and `ConfigError::ChannelCapacityTooLarge` to validate
+  `update_channel_capacity` and `session_event_channel_capacity` during
+  `ClientConfigBuilder::build`.
 - `MessageResult::Uncertain` for numbered messages accepted (`REQOK`) on a
   session that was replaced before `MSGDONE`/`MSGFAIL` arrived, or whose
   transport write/response failed after bytes may have reached the server
@@ -20,6 +23,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Redacted `SessionId` in `Debug` and `Display` output, logged session
+  `generation` instead of raw session identifiers, and redacted WebSocket
+  control links in diagnostics (`docs/spec/02-session-lifecycle.md` §3.1).
+- Reserved session command queue capacity in `Client::subscribe` before
+  registering router routes so cancelled subscriptions never leak orphaned
+  routes (`docs/spec/03-requests.md` §6).
+- Emitted a terminal `SubscriptionEvent::Unsubscribed` event when
+  unsubscribing an unissued subscription or replacing a session while an
+  unsubscribe is in flight, and restored state when an unsubscribe dispatch
+  fails before sending (`docs/spec/03-requests.md` §7;
+  `docs/spec/04-notifications.md` §3.4).
+- Validated bracketed IPv6 server addresses with `std::net::Ipv6Addr` and
+  rejected trailing garbage after `]` in `ServerAddress::try_new`.
+- Optimized `ItemUpdate::is_field_changed` from linear scan to O(1) on full
+  snapshots and O(log k) binary search on partial updates with zero extra
+  memory (`docs/spec/04-notifications.md` §2.3).
+- Updated `examples/ig_stream.rs` to use account-scoped `PRICE:<account>:<epic>`
+  subscriptions on the `Pricing` adapter, removed retired `MARKET`/`L1` paths,
+  and sanitized account/login output.
 - Drained ready commands and stop signals between zero-delay clean rebinds so
   buffered HTTP long-polling responses (`CONOK` + `LOOP,0`) cannot starve
   queued subscriptions or shutdown (`docs/spec/02-session-lifecycle.md` §7.1,

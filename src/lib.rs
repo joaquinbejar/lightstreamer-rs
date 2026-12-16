@@ -182,7 +182,7 @@ pub use client::Client;
 // --- Configuration ----------------------------------------------------------
 pub use config::{
     AdapterSet, ClientConfig, ClientConfigBuilder, ConfigError, ConnectionOptions, Credentials,
-    MAX_TIMING, RetryPolicy, ServerAddress, Transport,
+    MAX_CHANNEL_CAPACITY, MAX_TIMING, RetryPolicy, ServerAddress, Transport,
 };
 
 // --- Describing a subscription ----------------------------------------------
