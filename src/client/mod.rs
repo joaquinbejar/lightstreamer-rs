@@ -545,11 +545,12 @@ impl Client {
     /// # Messages are never resent
     ///
     /// If the session is replaced while a message is in flight, this crate
-    /// reports [`MessageResult::NotSent`] rather than sending it again. The
+    /// reports [`MessageResult::Uncertain`] rather than sending it again. The
     /// server deduplicates messages by their progressive number *within a
     /// session*, so replaying one across a replacement would restart the
-    /// numbering it deduplicates against. Whether to retry is a decision only
-    /// the caller can make correctly.
+    /// numbering it deduplicates against, and the replaced session may have
+    /// already processed the message before disconnecting. Whether to retry is
+    /// a decision only the caller can make correctly.
     ///
     /// # Errors
     ///
