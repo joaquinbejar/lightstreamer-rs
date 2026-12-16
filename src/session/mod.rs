@@ -1500,16 +1500,6 @@ struct InFlightMessageKey {
     prog: u64,
 }
 
-/// Lifecycle stage of an in-flight message awaiting `MSGDONE` / `MSGFAIL`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MessageStage {
-    /// Sent on the wire, awaiting both `REQOK`/`REQERR` and `MSGDONE`/`MSGFAIL`.
-    PendingAck,
-    /// `REQOK` received; request acceptance is complete, still awaiting
-    /// `MSGDONE` or `MSGFAIL`.
-    Accepted,
-}
-
 /// The desired-state form of a value accepted by a `reconf`.
 ///
 /// `reconf` cannot ask for `unfiltered`, so every value it can carry has a
@@ -1822,10 +1812,10 @@ pub(crate) struct SessionDriver<T: Transport> {
     pending: HashMap<String, Pending>,
     /// Numbered messages awaiting their `MSGDONE`/`MSGFAIL` processing outcome,
     /// tracked independently of `pending` (request acceptance) so a session
-    /// replacement after `REQOK` still reports a single `Uncertain` outcome
-    /// without resending [`docs/spec/03-requests.md` §§12, 13;
+    /// replacement while a message is in flight reports a single `Uncertain`
+    /// outcome without resending [`docs/spec/03-requests.md` §§12, 13;
     /// `docs/spec/04-notifications.md` §4].
-    in_flight_messages: HashMap<InFlightMessageKey, MessageStage>,
+    in_flight_messages: std::collections::HashSet<InFlightMessageKey>,
     /// Which session this driver is on: incremented every time a session is
     /// created or recreated, never reset. Pending control requests carry it so
     /// that a late response from a replaced session cannot mutate the
@@ -1905,7 +1895,7 @@ impl<T: Transport> SessionDriver<T> {
             prog_honoured: false,
             registry: Registry::new(),
             pending: HashMap::new(),
-            in_flight_messages: HashMap::new(),
+            in_flight_messages: std::collections::HashSet::new(),
             generation: 1,
             next_request_id: 1,
             force_rebind_outstanding: false,
@@ -2780,26 +2770,30 @@ impl<T: Transport> SessionDriver<T> {
                 expects_outcome,
             } = kind
             {
-                let should_report_not_sent = if expects_outcome {
+                let should_report_uncertain = if expects_outcome {
                     prog.is_some_and(|p| {
-                        self.in_flight_messages
-                            .remove(&InFlightMessageKey {
-                                generation: pending_generation,
-                                sequence: sequence.clone(),
-                                prog: p,
-                            })
-                            .is_some()
+                        self.in_flight_messages.remove(&InFlightMessageKey {
+                            generation: pending_generation,
+                            sequence: sequence.clone(),
+                            prog: p,
+                        })
                     })
                 } else {
                     true
                 };
-                if should_report_not_sent {
+                if should_report_uncertain {
+                    // The message was already written to the socket; only its
+                    // acknowledgement was missing when the session was
+                    // replaced, so the server may have processed it
+                    // [`docs/spec/03-requests.md` §§12, 13].
                     self.emit(SessionEvent::Message {
                         progressive: None,
                         sequence,
                         prog,
-                        result: MessageResult::NotSent {
-                            reason: "the session the message was sent on was replaced".to_owned(),
+                        result: MessageResult::Uncertain {
+                            reason: "the session the message was sent on was replaced; \
+                                     processing outcome is unknown"
+                                .to_owned(),
                         },
                     })
                     .await;
@@ -2819,17 +2813,17 @@ impl<T: Transport> SessionDriver<T> {
         // had already been accepted (`REQOK`), so `self.pending` no longer
         // held it. Report its processing outcome as uncertain without resending
         // [`docs/spec/03-requests.md` §§12, 13; `docs/spec/04-notifications.md` §4].
-        let mut stale_messages: Vec<(InFlightMessageKey, MessageStage)> = self
+        let mut stale_messages: Vec<InFlightMessageKey> = self
             .in_flight_messages
-            .extract_if(|key, _| key.generation != generation)
+            .extract_if(|key| key.generation != generation)
             .collect();
-        // Deterministic emission order across HashMap runs.
-        stale_messages.sort_by(|(a, _), (b, _)| {
+        // Deterministic emission order across HashSet runs.
+        stale_messages.sort_by(|a, b| {
             a.generation
                 .cmp(&b.generation)
                 .then_with(|| a.prog.cmp(&b.prog))
         });
-        for (key, _stage) in stale_messages {
+        for key in stale_messages {
             self.emit(SessionEvent::Message {
                 progressive: None,
                 sequence: key.sequence,
@@ -3052,8 +3046,28 @@ impl<T: Transport> SessionDriver<T> {
                 .await;
             }
             notification => {
+                let is_activation = matches!(
+                    notification,
+                    Notification::SubscriptionOk { .. }
+                        | Notification::SubscriptionCommandOk { .. }
+                );
                 if let Some(event) = self.interpret_for_subscription(progressive, &notification) {
+                    let rejected_activation_key = if is_activation
+                        && let SessionEvent::Subscription { key, outcome, .. } = &event
+                        && outcome.is_err()
+                    {
+                        Some(*key)
+                    } else {
+                        None
+                    };
                     self.emit(event).await;
+                    // When activation validation fails (`SUBOK`/`SUBCMD`), the
+                    // server still considers the subscription active and will
+                    // keep streaming updates; issue a delete so it stops
+                    // [`docs/spec/04-notifications.md` §§3.1, 3.2, 3.4].
+                    if let Some(key) = rejected_activation_key {
+                        self.unsubscribe(key).await;
+                    }
                 }
             }
         }
@@ -3209,31 +3223,15 @@ impl<T: Transport> SessionDriver<T> {
                 // and re-issues every `add` [ibid. §6.1]. Committing it here,
                 // and only here, is what stops a reconnection silently putting
                 // the caller's frequency ceiling back where it started.
-                match kind {
-                    PendingKind::Reconfigure { key, max_frequency } => {
-                        if let Some(entry) = self.registry.entries.get_mut(&key) {
-                            entry.spec.requested_max_frequency =
-                                Some(as_requested_frequency(max_frequency));
-                            tracing::debug!(
-                                key = key.get(),
-                                "frequency reconfiguration accepted and committed to the desired state"
-                            );
-                        }
-                    }
-                    PendingKind::SendMessage {
-                        sequence,
-                        prog: Some(prog),
-                        expects_outcome: true,
-                    } => {
-                        if let Some(stage) = self.in_flight_messages.get_mut(&InFlightMessageKey {
-                            generation: self.generation,
-                            sequence,
-                            prog,
-                        }) {
-                            *stage = MessageStage::Accepted;
-                        }
-                    }
-                    _ => {}
+                if let PendingKind::Reconfigure { key, max_frequency } = kind
+                    && let Some(entry) = self.registry.entries.get_mut(&key)
+                {
+                    entry.spec.requested_max_frequency =
+                        Some(as_requested_frequency(max_frequency));
+                    tracing::debug!(
+                        key = key.get(),
+                        "frequency reconfiguration accepted and committed to the desired state"
+                    );
                 }
                 target
             }
@@ -3320,13 +3318,11 @@ impl<T: Transport> SessionDriver<T> {
                 } => {
                     let should_report_refused = if expects_outcome {
                         prog.is_some_and(|p| {
-                            self.in_flight_messages
-                                .remove(&InFlightMessageKey {
-                                    generation: self.generation,
-                                    sequence: sequence.clone(),
-                                    prog: p,
-                                })
-                                .is_some()
+                            self.in_flight_messages.remove(&InFlightMessageKey {
+                                generation: self.generation,
+                                sequence: sequence.clone(),
+                                prog: p,
+                            })
                         })
                     } else {
                         true
@@ -3556,14 +3552,11 @@ impl<T: Transport> SessionDriver<T> {
             })
             .await;
         } else if expects_outcome && let Some(prog) = prog {
-            self.in_flight_messages.insert(
-                InFlightMessageKey {
-                    generation: self.generation,
-                    sequence,
-                    prog,
-                },
-                MessageStage::PendingAck,
-            );
+            self.in_flight_messages.insert(InFlightMessageKey {
+                generation: self.generation,
+                sequence,
+                prog,
+            });
         }
     }
 
@@ -6838,7 +6831,7 @@ mod tests {
         assert_eq!(reported.len(), 1, "exactly one report: {reported:?}");
         assert!(matches!(
             reported.first().map(|(_, _, _, result)| result),
-            Some(MessageResult::NotSent { .. })
+            Some(MessageResult::Uncertain { .. })
         ));
     }
 

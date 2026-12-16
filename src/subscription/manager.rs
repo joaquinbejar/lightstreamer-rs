@@ -812,12 +812,17 @@ impl SubscriptionManager {
         );
 
         // §2.3: the normative decoding algorithm, which owns the markers, the
-        // unchanged runs and the diff formats. If decoding fails, the server
-        // may already have advanced its baseline for this item, so we
-        // invalidate this item's baseline defensively: subsequent unchanged
-        // runs or diffs are rejected until a complete replacement update or a
-        // resubscribe restores every field. Other items in the same
-        // subscription are unaffected.
+        // unchanged runs and the diff formats.
+        //
+        // SPEC-AMBIGUITY (undecodable-update-baseline): §2.3 does not state
+        // what a client should do with an item's field baseline after a `U`
+        // value list fails to decode. Because the server may have already
+        // advanced its own baseline on that update, keeping the old field
+        // values would allow a later delta to present stale values as current.
+        // Choice: invalidate the affected item's baseline defensively so
+        // subsequent unchanged runs or diffs are rejected until a complete
+        // replacement update or a resubscribe restores every field. Other
+        // items in the same subscription are unaffected.
         let outcome = match tracker.state.apply(raw_values) {
             Ok(outcome) => outcome,
             Err(error) => {
