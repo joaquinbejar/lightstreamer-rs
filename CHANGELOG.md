@@ -29,6 +29,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Synchronized `docs/README.md` with current WebSocket, HTTP streaming, and
+  HTTP long-polling transport support and made `RELEASING.md` self-contained
+  without references to private working documents.
 - Redacted `SessionId` in `Debug` and `Display` output, logged session
   `generation` instead of raw session identifiers, and logged only presence
   (`control_link_set`) for control links in both HTTP and WebSocket diagnostics
