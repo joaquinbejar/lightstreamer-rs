@@ -6,8 +6,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added
+
+- `MessageResult::Uncertain` for numbered messages accepted (`REQOK`) on a
+  session that was replaced before `MSGDONE`/`MSGFAIL` arrived (TLCP 2.5.0,
+  `docs/spec/03-requests.md` §§12–13 and `docs/spec/04-notifications.md` §4).
+
 ### Fixed
 
+- Invalidated the affected item's field baseline after an undecodable `U`
+  update so subsequent delta updates cannot present stale values as current; a
+  complete replacement update or resubscribe restores the item while
+  independent items continue flowing (`docs/spec/04-notifications.md` §§2.2–2.3).
+- Tracked in-flight message processing outcomes independently of request
+  acceptance by `(generation, LS_sequence, LS_msg_prog)`, delivering exactly
+  one report across session replacement without automatic replay
+  (`docs/spec/03-requests.md` §§12–13; `docs/spec/04-notifications.md` §4).
+- Validated `SUBOK`/`SUBCMD` mode compatibility, non-zero dimensions,
+  distinct `SUBCMD` key/command field indices, and an aggregate cell allocation
+  budget before allocating item state, and committed registry activation only
+  when validation succeeds (`docs/spec/04-notifications.md` §§3.1–3.2).
 - Replaced deprecated `AtomicU64::fetch_update` calls in client and subscription
   key allocation with an MSRV-compatible `compare_exchange_weak` loop, keeping
   checked exhaustion behavior and clean strict Clippy builds on Rust 1.100+.

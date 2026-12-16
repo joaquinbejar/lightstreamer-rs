@@ -40,6 +40,14 @@ use crate::subscription::update::ItemState;
 // Errors
 // ---------------------------------------------------------------------------
 
+/// Default upper bound on `item_count * field_count` accepted on activation
+/// (`SUBOK` / `SUBCMD`) [`docs/spec/04-notifications.md` §3.1, §3.2].
+///
+/// Caps the per-subscription field-slot allocation against a misbehaving or
+/// hostile server announcing huge counts, while remaining generous for
+/// realistic schemas (for example, 10,000 items by 100 fields).
+pub(crate) const DEFAULT_MAX_SUBSCRIPTION_CELLS: usize = 1_000_000;
+
 /// A subscription notification that cannot be reconciled with the state this
 /// client holds.
 ///
@@ -91,6 +99,54 @@ pub(crate) enum SubscriptionError {
         position: u64,
         /// How many fields the schema actually has.
         field_count: usize,
+    },
+
+    /// `SUBCMD` placed both `key` and `command` at the same field position
+    /// [`docs/spec/04-notifications.md` §3.2].
+    #[error("`SUBCMD` places both `key` and `command` at field position {position}")]
+    DuplicateCommandFields {
+        /// The duplicated 1-based field position.
+        position: u64,
+    },
+
+    /// `SUBOK` arrived for a `COMMAND` subscription, or `SUBCMD` arrived for a
+    /// non-`COMMAND` subscription [`docs/spec/04-notifications.md` §3.1, §3.2].
+    #[error("`{tag}` does not match subscription mode `{mode:?}`")]
+    ModeMismatch {
+        /// Either `SUBOK` or `SUBCMD`.
+        tag: &'static str,
+        /// The mode the subscription was requested with.
+        mode: SubscriptionMode,
+    },
+
+    /// `SUBOK` / `SUBCMD` announced a zero item or field count
+    /// [`docs/spec/04-notifications.md` §3.1, §3.2].
+    #[error(
+        "`{tag}` announced invalid subscription dimensions ({item_count} items, {field_count} fields)"
+    )]
+    InvalidDimensions {
+        /// Either `SUBOK` or `SUBCMD`.
+        tag: &'static str,
+        /// The announced item count.
+        item_count: u32,
+        /// The announced field count.
+        field_count: u32,
+    },
+
+    /// `SUBOK` / `SUBCMD` announced more item-field cells than the client's
+    /// allocation budget permits [`docs/spec/04-notifications.md` §3.1, §3.2].
+    #[error(
+        "`{tag}` dimensions ({item_count} items x {field_count} fields) exceed the maximum budget of {max_cells} cells"
+    )]
+    DimensionsExceeded {
+        /// Either `SUBOK` or `SUBCMD`.
+        tag: &'static str,
+        /// The announced item count.
+        item_count: u32,
+        /// The announced field count.
+        field_count: u32,
+        /// The maximum aggregate cell count allowed.
+        max_cells: usize,
     },
 
     /// The value list of a `U` could not be decoded against the item's current
@@ -355,6 +411,7 @@ pub(crate) struct SubscriptionManager {
     snapshot_requested: bool,
     declared_items: Vec<String>,
     declared_fields: Vec<String>,
+    max_cells: usize,
     activation: Activation,
 }
 
@@ -379,11 +436,31 @@ impl SubscriptionManager {
         declared_items: Vec<String>,
         declared_fields: Vec<String>,
     ) -> Self {
+        Self::with_max_cells(
+            mode,
+            snapshot_requested,
+            declared_items,
+            declared_fields,
+            DEFAULT_MAX_SUBSCRIPTION_CELLS,
+        )
+    }
+
+    /// Creates a manager with an explicit aggregate `item_count * field_count`
+    /// allocation ceiling.
+    #[must_use]
+    pub(crate) fn with_max_cells(
+        mode: SubscriptionMode,
+        snapshot_requested: bool,
+        declared_items: Vec<String>,
+        declared_fields: Vec<String>,
+        max_cells: usize,
+    ) -> Self {
         Self {
             mode,
             snapshot_requested,
             declared_items,
             declared_fields,
+            max_cells,
             activation: Activation::Pending,
         }
     }
@@ -592,16 +669,77 @@ impl SubscriptionManager {
         field_count: u32,
         command_fields: Option<(u32, u32)>,
     ) -> Result<SubscriptionEvent, SubscriptionError> {
-        let items = to_usize(item_count);
-        let fields = to_usize(field_count);
+        let tag = if command_fields.is_some() {
+            "SUBCMD"
+        } else {
+            "SUBOK"
+        };
+
+        if self.is_ended() {
+            return Err(SubscriptionError::Ended { tag });
+        }
+
+        // §3.1 / §3.2: `SUBCMD` is exclusively for `COMMAND` mode and `SUBOK`
+        // is for `MERGE`, `DISTINCT`, and `RAW`.
+        let expects_command = matches!(self.mode, SubscriptionMode::Command);
+        if expects_command != command_fields.is_some() {
+            return Err(SubscriptionError::ModeMismatch {
+                tag,
+                mode: self.mode,
+            });
+        }
+
+        // §3.1 / §3.2: both counts are positive (1-based indexing).
+        if item_count == 0 || field_count == 0 {
+            return Err(SubscriptionError::InvalidDimensions {
+                tag,
+                item_count,
+                field_count,
+            });
+        }
+
+        let (Ok(items), Ok(fields)) = (usize::try_from(item_count), usize::try_from(field_count))
+        else {
+            return Err(SubscriptionError::DimensionsExceeded {
+                tag,
+                item_count,
+                field_count,
+                max_cells: self.max_cells,
+            });
+        };
+
+        // Check aggregate cell count with checked multiplication before
+        // allocating any per-item or per-field buffers.
+        let total_cells =
+            items
+                .checked_mul(fields)
+                .ok_or(SubscriptionError::DimensionsExceeded {
+                    tag,
+                    item_count,
+                    field_count,
+                    max_cells: self.max_cells,
+                })?;
+        if total_cells > self.max_cells {
+            return Err(SubscriptionError::DimensionsExceeded {
+                tag,
+                item_count,
+                field_count,
+                max_cells: self.max_cells,
+            });
+        }
 
         // §3.2: the key and command positions are 1-based indices "of the field
-        // that contains the key / the command", so they must name a field of
-        // the schema the same line just declared.
+        // that contains the key / the command", so they must name two distinct
+        // fields of the schema the same line just declared.
         let zero_based = match command_fields {
             Some((key, command)) => {
                 let key_index = command_field_position("key", key, fields)?;
                 let command_index = command_field_position("command", command, fields)?;
+                if key_index == command_index {
+                    return Err(SubscriptionError::DuplicateCommandFields {
+                        position: u64::from(key),
+                    });
+                }
                 Some((key_index, command_index))
             }
             None => None,
@@ -674,9 +812,19 @@ impl SubscriptionManager {
         );
 
         // §2.3: the normative decoding algorithm, which owns the markers, the
-        // unchanged runs and the diff formats. A rejected list leaves the item
-        // untouched, so `seen_update` is only set once the update committed.
-        let outcome = tracker.state.apply(raw_values)?;
+        // unchanged runs and the diff formats. If decoding fails, the server
+        // may already have advanced its baseline for this item, so we
+        // invalidate this item's baseline defensively: subsequent unchanged
+        // runs or diffs are rejected until a complete replacement update or a
+        // resubscribe restores every field. Other items in the same
+        // subscription are unaffected.
+        let outcome = match tracker.state.apply(raw_values) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracker.state.invalidate_baseline();
+                return Err(error.into());
+            }
+        };
         tracker.seen_update = true;
 
         let field_count = tracker.state.field_count();
@@ -1271,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_malformed_value_list_is_reported_and_changes_nothing() {
+    fn test_a_malformed_value_list_invalidates_baseline_until_full_replacement() {
         let mut manager = quote_manager(true);
         let _ = expect_update(
             &mut manager,
@@ -1283,10 +1431,23 @@ mod tests {
             manager.handle(&update(1, "a|b")),
             Err(SubscriptionError::Value(ProtocolError::FieldValue { .. }))
         ));
-        // The item is intact, and still counts as having seen an update.
-        let next = expect_update(&mut manager, &update(1, "^10"));
-        assert_eq!(next.field_by_name("price"), Some(FieldValue::Text("3.04")));
-        assert!(!next.is_snapshot());
+        // Continuity for item 1 is now lost: unchanged runs are rejected rather
+        // than replaying stale values from before the failed update.
+        assert!(matches!(
+            manager.handle(&update(1, "^10")),
+            Err(SubscriptionError::Value(ProtocolError::FieldValue { .. }))
+        ));
+        // A complete replacement restores the baseline, and still counts as
+        // real-time because the item already received its snapshot.
+        let restored = expect_update(
+            &mut manager,
+            &update(1, "20:01:00|3.10|0.06|2.41|3.67|3.09|3.10|#|#|$"),
+        );
+        assert_eq!(
+            restored.field_by_name("price"),
+            Some(FieldValue::Text("3.10"))
+        );
+        assert!(!restored.is_snapshot());
     }
 
     // -- COMMAND mode --------------------------------------------------------
@@ -1502,5 +1663,195 @@ mod tests {
         assert_eq!(first.field_name(10), Some("status"));
         assert_eq!(first.field_position("status"), Some(10));
         assert_eq!(first.field_position("nope"), None);
+    }
+
+    // -- Issue #10: baseline invalidation after undecodable update -----------
+
+    #[test]
+    fn test_undecodable_update_blocks_mixed_quotes_and_preserves_other_items() {
+        // Two items, two fields each [`docs/spec/04-notifications.md` §§2.2, 2.3].
+        let mut manager = SubscriptionManager::new(
+            SubscriptionMode::Merge,
+            true,
+            names(&["item1", "item2"]),
+            names(&["bid", "ask"]),
+        );
+        assert!(manager.handle(&subok(2, 2)).is_ok());
+
+        // Establish baselines on both items.
+        let first_item1 = expect_update(&mut manager, &update(1, "100|101"));
+        assert_eq!(
+            first_item1.field_by_name("bid"),
+            Some(FieldValue::Text("100"))
+        );
+        assert_eq!(
+            first_item1.field_by_name("ask"),
+            Some(FieldValue::Text("101"))
+        );
+
+        let first_item2 = expect_update(&mut manager, &update(2, "200|201"));
+        assert_eq!(
+            first_item2.field_by_name("bid"),
+            Some(FieldValue::Text("200"))
+        );
+
+        // Undecodable update on item 1 (`%ZZ` is an invalid percent-escape).
+        assert!(matches!(
+            manager.handle(&update(1, "102|%ZZ")),
+            Err(SubscriptionError::Value(_))
+        ));
+
+        // Subsequent delta on item 1 MUST NOT produce a mixed `100|103` quote.
+        assert!(matches!(
+            manager.handle(&update(1, "|103")),
+            Err(SubscriptionError::Value(ProtocolError::FieldValue { .. }))
+        ));
+        // Unchanged run and TLCP-diff are also rejected until a full baseline arrives.
+        assert!(matches!(
+            manager.handle(&update(1, "^2")),
+            Err(SubscriptionError::Value(ProtocolError::FieldValue { .. }))
+        ));
+        assert!(matches!(
+            manager.handle(&update(1, "^Tabc|103")),
+            Err(SubscriptionError::Value(ProtocolError::FieldValue { .. }))
+        ));
+
+        // Independent item 2 keeps flowing normally with deltas.
+        let delta_item2 = expect_update(&mut manager, &update(2, "|202"));
+        assert_eq!(
+            delta_item2.field_by_name("bid"),
+            Some(FieldValue::Text("200"))
+        );
+        assert_eq!(
+            delta_item2.field_by_name("ask"),
+            Some(FieldValue::Text("202"))
+        );
+
+        // A full replacement on item 1 restores continuity.
+        let restored = expect_update(&mut manager, &update(1, "104|105"));
+        assert_eq!(restored.field_by_name("bid"), Some(FieldValue::Text("104")));
+        assert_eq!(restored.field_by_name("ask"), Some(FieldValue::Text("105")));
+
+        // After full replacement, deltas work again on item 1.
+        let next_delta = expect_update(&mut manager, &update(1, "|106"));
+        assert_eq!(
+            next_delta.field_by_name("bid"),
+            Some(FieldValue::Text("104"))
+        );
+        assert_eq!(
+            next_delta.field_by_name("ask"),
+            Some(FieldValue::Text("106"))
+        );
+    }
+
+    // -- Issue #22: activation validation & aggregate cell budget ------------
+
+    #[test]
+    fn test_activation_rejects_mode_mismatch_and_leaves_no_schema() {
+        // `SUBOK` on a `COMMAND` subscription [`docs/spec/04-notifications.md` §§3.1, 3.2].
+        let mut cmd =
+            SubscriptionManager::new(SubscriptionMode::Command, true, Vec::new(), Vec::new());
+        assert!(matches!(
+            cmd.handle(&subok(1, 3)),
+            Err(SubscriptionError::ModeMismatch {
+                tag: "SUBOK",
+                mode: SubscriptionMode::Command,
+            })
+        ));
+        assert!(!cmd.is_active());
+        assert_eq!(cmd.item_count(), None);
+        assert_eq!(cmd.field_count(), None);
+
+        // `SUBCMD` on a `MERGE` subscription.
+        let mut merge =
+            SubscriptionManager::new(SubscriptionMode::Merge, true, Vec::new(), Vec::new());
+        assert!(matches!(
+            merge.handle(&subcmd(1, 3, 1, 2)),
+            Err(SubscriptionError::ModeMismatch {
+                tag: "SUBCMD",
+                mode: SubscriptionMode::Merge,
+            })
+        ));
+        assert!(!merge.is_active());
+        assert_eq!(merge.item_count(), None);
+    }
+
+    #[test]
+    fn test_activation_enforces_dimensions_checked_mul_and_cell_budget() {
+        // Small test budget of 6 cells.
+        let mut manager = SubscriptionManager::with_max_cells(
+            SubscriptionMode::Merge,
+            false,
+            Vec::new(),
+            Vec::new(),
+            6,
+        );
+
+        // Zero items or zero fields rejected.
+        assert!(matches!(
+            manager.handle(&subok(0, 2)),
+            Err(SubscriptionError::InvalidDimensions {
+                tag: "SUBOK",
+                item_count: 0,
+                field_count: 2,
+            })
+        ));
+        assert!(matches!(
+            manager.handle(&subok(2, 0)),
+            Err(SubscriptionError::InvalidDimensions {
+                tag: "SUBOK",
+                item_count: 2,
+                field_count: 0,
+            })
+        ));
+
+        // Exceeds budget (2 * 4 = 8 > 6) and checked_mul overflow (`u32::MAX * u32::MAX`).
+        assert!(matches!(
+            manager.handle(&subok(2, 4)),
+            Err(SubscriptionError::DimensionsExceeded { max_cells: 6, .. })
+        ));
+        assert!(matches!(
+            manager.handle(&subok(u32::MAX, u32::MAX)),
+            Err(SubscriptionError::DimensionsExceeded { max_cells: 6, .. })
+        ));
+        assert!(!manager.is_active());
+
+        // Exact boundary (2 * 3 = 6) succeeds.
+        assert!(matches!(
+            manager.handle(&subok(2, 3)),
+            Ok(Some(SubscriptionEvent::Activated {
+                item_count: 2,
+                field_count: 3,
+                command_fields: None,
+            }))
+        ));
+        assert!(manager.is_active());
+    }
+
+    #[test]
+    fn test_activation_rejects_duplicate_and_invalid_subcmd_positions() {
+        let mut manager =
+            SubscriptionManager::new(SubscriptionMode::Command, true, Vec::new(), Vec::new());
+        assert!(matches!(
+            manager.handle(&subcmd(1, 3, 2, 2)),
+            Err(SubscriptionError::DuplicateCommandFields { position: 2 })
+        ));
+        assert!(!manager.is_active());
+        assert!(matches!(
+            manager.handle(&subcmd(1, 3, 4, 2)),
+            Err(SubscriptionError::CommandFieldOutOfRange { role: "key", .. })
+        ));
+        assert!(!manager.is_active());
+
+        // Valid `SUBCMD` activates normally.
+        assert!(matches!(
+            manager.handle(&subcmd(1, 3, 1, 2)),
+            Ok(Some(SubscriptionEvent::Activated {
+                item_count: 1,
+                field_count: 3,
+                command_fields: Some(CommandFields { key: 1, command: 2 }),
+            }))
+        ));
+        assert!(manager.is_active());
     }
 }

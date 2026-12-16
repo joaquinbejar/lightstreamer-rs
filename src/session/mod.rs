@@ -825,6 +825,16 @@ pub(crate) enum MessageResult {
         /// What stopped it. Never contains a credential.
         reason: String,
     },
+
+    /// The server accepted the message (`REQOK`), but the session was replaced
+    /// before `MSGDONE` or `MSGFAIL` arrived, so processing outcome is unknown
+    /// [`docs/spec/03-requests.md` §§12, 13; `docs/spec/04-notifications.md`
+    /// §4]. Never resent automatically.
+    Uncertain {
+        /// Why the outcome could not be established. Never contains a
+        /// credential.
+        reason: String,
+    },
 }
 
 /// What one subscription notification meant, or the typed reason it could not
@@ -1430,6 +1440,10 @@ enum PendingKind {
     SendMessage {
         sequence: MessageSequence,
         prog: Option<u64>,
+        /// Whether the caller requested a processing outcome
+        /// (`LS_outcome != false` with a progressive number)
+        /// [`docs/spec/03-requests.md` §12.1].
+        expects_outcome: bool,
     },
     ForceRebind,
     Destroy,
@@ -1474,6 +1488,26 @@ struct Pending {
     /// Which session generation issued it. See
     /// [`SessionDriver::generation`].
     generation: u64,
+}
+
+/// Identifies a numbered message whose `MSGDONE` / `MSGFAIL` outcome is still
+/// in flight on a specific session generation
+/// [`docs/spec/03-requests.md` §12.1; `docs/spec/04-notifications.md` §4].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct InFlightMessageKey {
+    generation: u64,
+    sequence: MessageSequence,
+    prog: u64,
+}
+
+/// Lifecycle stage of an in-flight message awaiting `MSGDONE` / `MSGFAIL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageStage {
+    /// Sent on the wire, awaiting both `REQOK`/`REQERR` and `MSGDONE`/`MSGFAIL`.
+    PendingAck,
+    /// `REQOK` received; request acceptance is complete, still awaiting
+    /// `MSGDONE` or `MSGFAIL`.
+    Accepted,
 }
 
 /// The desired-state form of a value accepted by a `reconf`.
@@ -1786,6 +1820,12 @@ pub(crate) struct SessionDriver<T: Transport> {
 
     registry: Registry,
     pending: HashMap<String, Pending>,
+    /// Numbered messages awaiting their `MSGDONE`/`MSGFAIL` processing outcome,
+    /// tracked independently of `pending` (request acceptance) so a session
+    /// replacement after `REQOK` still reports a single `Uncertain` outcome
+    /// without resending [`docs/spec/03-requests.md` §§12, 13;
+    /// `docs/spec/04-notifications.md` §4].
+    in_flight_messages: HashMap<InFlightMessageKey, MessageStage>,
     /// Which session this driver is on: incremented every time a session is
     /// created or recreated, never reset. Pending control requests carry it so
     /// that a late response from a replaced session cannot mutate the
@@ -1865,6 +1905,7 @@ impl<T: Transport> SessionDriver<T> {
             prog_honoured: false,
             registry: Registry::new(),
             pending: HashMap::new(),
+            in_flight_messages: HashMap::new(),
             generation: 1,
             next_request_id: 1,
             force_rebind_outstanding: false,
@@ -2714,41 +2755,89 @@ impl<T: Transport> SessionDriver<T> {
     /// replacement.
     async fn retire_stale_pending(&mut self) {
         let generation = self.generation;
-        let stale: Vec<(String, PendingKind)> = self
+        let stale: Vec<(String, u64, PendingKind)> = self
             .pending
             .extract_if(|_, pending| pending.generation != generation)
-            .map(|(id, pending)| (id, pending.kind))
+            .map(|(id, pending)| (id, pending.generation, pending.kind))
             .collect();
-        if stale.is_empty() {
-            return;
+
+        if !stale.is_empty() {
+            tracing::debug!(
+                count = stale.len(),
+                "retiring control requests issued by a session that was replaced"
+            );
         }
-        tracing::debug!(
-            count = stale.len(),
-            "retiring control requests issued by a session that was replaced"
-        );
-        for (request_id, kind) in stale {
+        for (request_id, pending_generation, kind) in stale {
             let target = kind.target();
             // No `LOOP` can now be attributed to a `force_rebind` the previous
             // session never answered.
             if matches!(kind, PendingKind::ForceRebind) {
                 self.force_rebind_outstanding = false;
             }
-            if let PendingKind::SendMessage { sequence, prog } = kind {
-                self.emit(SessionEvent::Message {
-                    progressive: None,
-                    sequence,
-                    prog,
-                    result: MessageResult::NotSent {
-                        reason: "the session the message was sent on was replaced".to_owned(),
-                    },
-                })
-                .await;
+            if let PendingKind::SendMessage {
+                sequence,
+                prog,
+                expects_outcome,
+            } = kind
+            {
+                let should_report_not_sent = if expects_outcome {
+                    prog.is_some_and(|p| {
+                        self.in_flight_messages
+                            .remove(&InFlightMessageKey {
+                                generation: pending_generation,
+                                sequence: sequence.clone(),
+                                prog: p,
+                            })
+                            .is_some()
+                    })
+                } else {
+                    true
+                };
+                if should_report_not_sent {
+                    self.emit(SessionEvent::Message {
+                        progressive: None,
+                        sequence,
+                        prog,
+                        result: MessageResult::NotSent {
+                            reason: "the session the message was sent on was replaced".to_owned(),
+                        },
+                    })
+                    .await;
+                }
             }
             self.emit(SessionEvent::ControlResponse {
                 request_id: RequestId::try_new(request_id).ok(),
                 target,
                 outcome: ControlOutcome::NotSent {
                     reason: "the session the request was issued on was replaced".to_owned(),
+                },
+            })
+            .await;
+        }
+
+        // Any message still in `in_flight_messages` for a replaced generation
+        // had already been accepted (`REQOK`), so `self.pending` no longer
+        // held it. Report its processing outcome as uncertain without resending
+        // [`docs/spec/03-requests.md` §§12, 13; `docs/spec/04-notifications.md` §4].
+        let mut stale_messages: Vec<(InFlightMessageKey, MessageStage)> = self
+            .in_flight_messages
+            .extract_if(|key, _| key.generation != generation)
+            .collect();
+        // Deterministic emission order across HashMap runs.
+        stale_messages.sort_by(|(a, _), (b, _)| {
+            a.generation
+                .cmp(&b.generation)
+                .then_with(|| a.prog.cmp(&b.prog))
+        });
+        for (key, _stage) in stale_messages {
+            self.emit(SessionEvent::Message {
+                progressive: None,
+                sequence: key.sequence,
+                prog: Some(key.prog),
+                result: MessageResult::Uncertain {
+                    reason: "the session was replaced after the server accepted the message; \
+                             processing outcome is unknown"
+                        .to_owned(),
                 },
             })
             .await;
@@ -2928,6 +3017,11 @@ impl<T: Transport> SessionDriver<T> {
                 prog,
                 response,
             } => {
+                self.in_flight_messages.remove(&InFlightMessageKey {
+                    generation: self.generation,
+                    sequence: sequence.clone(),
+                    prog,
+                });
                 self.emit(SessionEvent::Message {
                     progressive: Some(progressive),
                     sequence,
@@ -2942,6 +3036,11 @@ impl<T: Transport> SessionDriver<T> {
                 code,
                 message,
             } => {
+                self.in_flight_messages.remove(&InFlightMessageKey {
+                    generation: self.generation,
+                    sequence: sequence.clone(),
+                    prog,
+                });
                 self.emit(SessionEvent::Message {
                     progressive: Some(progressive),
                     sequence,
@@ -2992,21 +3091,29 @@ impl<T: Transport> SessionDriver<T> {
         // subscription's own terminal event.
         let outcome = entry.manager.handle(notification);
 
-        match notification {
-            // "Real-time updates for the subscription start after this line"
-            // [`docs/spec/04-notifications.md` §3.1].
-            Notification::SubscriptionOk { .. } | Notification::SubscriptionCommandOk { .. } => {
-                entry.state = SubscriptionState::Active;
-                entry.was_active = true;
+        // Commit registry state transitions only when the subscription manager
+        // accepted the notification. A rejected `SUBOK`/`SUBCMD` (for example,
+        // mode mismatch, invalid dimensions, or out-of-range `SUBCMD` field
+        // indices) must not mark the subscription active [`docs/spec/04-notifications.md`
+        // §§3.1, 3.2].
+        if outcome.is_ok() {
+            match notification {
+                // "Real-time updates for the subscription start after this line"
+                // [`docs/spec/04-notifications.md` §3.1].
+                Notification::SubscriptionOk { .. }
+                | Notification::SubscriptionCommandOk { .. } => {
+                    entry.state = SubscriptionState::Active;
+                    entry.was_active = true;
+                }
+                // "After this line no further update for the subscription will be
+                // sent" [`docs/spec/04-notifications.md` §3.4], so the desired set
+                // loses it too — the caller asked for that.
+                Notification::Unsubscribed { .. } => {
+                    self.registry.entries.remove(&key);
+                    self.registry.by_sub_id.remove(&sub_id);
+                }
+                _ => {}
             }
-            // "After this line no further update for the subscription will be
-            // sent" [`docs/spec/04-notifications.md` §3.4], so the desired set
-            // loses it too — the caller asked for that.
-            Notification::Unsubscribed { .. } => {
-                self.registry.entries.remove(&key);
-                self.registry.by_sub_id.remove(&sub_id);
-            }
-            _ => {}
         }
 
         match outcome {
@@ -3102,15 +3209,31 @@ impl<T: Transport> SessionDriver<T> {
                 // and re-issues every `add` [ibid. §6.1]. Committing it here,
                 // and only here, is what stops a reconnection silently putting
                 // the caller's frequency ceiling back where it started.
-                if let PendingKind::Reconfigure { key, max_frequency } = kind
-                    && let Some(entry) = self.registry.entries.get_mut(&key)
-                {
-                    entry.spec.requested_max_frequency =
-                        Some(as_requested_frequency(max_frequency));
-                    tracing::debug!(
-                        key = key.get(),
-                        "frequency reconfiguration accepted and committed to the desired state"
-                    );
+                match kind {
+                    PendingKind::Reconfigure { key, max_frequency } => {
+                        if let Some(entry) = self.registry.entries.get_mut(&key) {
+                            entry.spec.requested_max_frequency =
+                                Some(as_requested_frequency(max_frequency));
+                            tracing::debug!(
+                                key = key.get(),
+                                "frequency reconfiguration accepted and committed to the desired state"
+                            );
+                        }
+                    }
+                    PendingKind::SendMessage {
+                        sequence,
+                        prog: Some(prog),
+                        expects_outcome: true,
+                    } => {
+                        if let Some(stage) = self.in_flight_messages.get_mut(&InFlightMessageKey {
+                            generation: self.generation,
+                            sequence,
+                            prog,
+                        }) {
+                            *stage = MessageStage::Accepted;
+                        }
+                    }
+                    _ => {}
                 }
                 target
             }
@@ -3190,16 +3313,35 @@ impl<T: Transport> SessionDriver<T> {
                 // will follow [`docs/spec/03-requests.md` §13.2]. Reporting it
                 // on the message surface as well is what keeps "every message
                 // gets exactly one outcome" true.
-                PendingKind::SendMessage { sequence, prog } => {
-                    self.emit(SessionEvent::Message {
-                        progressive: None,
-                        sequence,
-                        prog,
-                        result: MessageResult::Refused {
-                            cause: cause.clone(),
-                        },
-                    })
-                    .await;
+                PendingKind::SendMessage {
+                    sequence,
+                    prog,
+                    expects_outcome,
+                } => {
+                    let should_report_refused = if expects_outcome {
+                        prog.is_some_and(|p| {
+                            self.in_flight_messages
+                                .remove(&InFlightMessageKey {
+                                    generation: self.generation,
+                                    sequence: sequence.clone(),
+                                    prog: p,
+                                })
+                                .is_some()
+                        })
+                    } else {
+                        true
+                    };
+                    if should_report_refused {
+                        self.emit(SessionEvent::Message {
+                            progressive: None,
+                            sequence,
+                            prog,
+                            result: MessageResult::Refused {
+                                cause: cause.clone(),
+                            },
+                        })
+                        .await;
+                    }
                 }
                 // No `LOOP` will follow, so the next one must not be
                 // misattributed to T2.
@@ -3393,9 +3535,11 @@ impl<T: Transport> SessionDriver<T> {
             outcome: message.outcome,
         };
 
+        let expects_outcome = message.outcome != Some(false) && prog.is_some();
         let kind = PendingKind::SendMessage {
             sequence: sequence.clone(),
             prog,
+            expects_outcome,
         };
         if !self.dispatch(&request, request_id, kind).await {
             // `dispatch` has already reported the transport or encoding
@@ -3411,6 +3555,15 @@ impl<T: Transport> SessionDriver<T> {
                 },
             })
             .await;
+        } else if expects_outcome && let Some(prog) = prog {
+            self.in_flight_messages.insert(
+                InFlightMessageKey {
+                    generation: self.generation,
+                    sequence,
+                    prog,
+                },
+                MessageStage::PendingAck,
+            );
         }
     }
 
@@ -6781,5 +6934,198 @@ mod tests {
             !reissued.contains("LS_requested_max_frequency"),
             "a refused change is not desired state: {reissued}"
         );
+    }
+
+    // -- Issue #15: message outcome preservation across replacement ----------
+
+    #[tokio::test(start_paused = true)]
+    async fn test_message_replacement_after_reqok_reports_uncertain_without_replay() {
+        // Server accepts the message (`REQOK,1`), then forces session
+        // replacement before `MSGDONE`/`MSGFAIL` arrives
+        // [`docs/spec/03-requests.md` §§12, 13; `docs/spec/04-notifications.md` §4].
+        let first = vec![
+            line(F1_CONOK),
+            Step::AwaitControls(1),
+            line("REQOK,1"),
+            line("END,48,please reconnect"),
+        ];
+        let second = vec![line(F6_CONOK), line(SERVER_END)];
+
+        let outcome = drive(
+            websocket(),
+            options(),
+            vec![first, second],
+            vec![SessionCommand::SendMessage {
+                message: Box::new(OutgoingMessage::numbered("BUY 100", NonZeroU32::MIN)),
+            }],
+        )
+        .await;
+
+        let reported = messages(&outcome);
+        assert_eq!(reported.len(), 1, "exactly one report: {reported:?}");
+        assert!(matches!(
+            reported.first().map(|(_, _, _, result)| result),
+            Some(MessageResult::Uncertain { .. })
+        ));
+        // The message must NEVER be replayed on the replacement session.
+        let controls = outcome.controls();
+        let msg_controls: Vec<&String> = controls
+            .iter()
+            .filter(|params| params.contains("LS_message="))
+            .collect();
+        assert_eq!(
+            msg_controls.len(),
+            1,
+            "message must not be resent: {msg_controls:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_message_outcome_before_ack_reports_once_even_across_replacement() {
+        // `MSGDONE` arrives before `REQOK`, and then the session is replaced
+        // before `REQOK` ever arrives. Must report `Done` once and NOT emit a
+        // second `NotSent` or `Uncertain`.
+        let first = vec![
+            line(F1_CONOK),
+            Step::AwaitControls(1),
+            line("MSGDONE,*,1,executed"),
+            line("END,48,please reconnect"),
+        ];
+        let second = vec![line(F6_CONOK), line(SERVER_END)];
+
+        let outcome = drive(
+            websocket(),
+            options(),
+            vec![first, second],
+            vec![SessionCommand::SendMessage {
+                message: Box::new(OutgoingMessage::numbered("BUY 100", NonZeroU32::MIN)),
+            }],
+        )
+        .await;
+
+        let reported = messages(&outcome);
+        assert_eq!(reported.len(), 1, "exactly one report: {reported:?}");
+        assert!(matches!(
+            reported.first().map(|(_, _, _, result)| result),
+            Some(MessageResult::Done { response }) if response == "executed"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_message_refusal_followed_by_replacement_reports_once() {
+        let first = vec![
+            line(F1_CONOK),
+            Step::AwaitControls(1),
+            line("REQERR,1,65,message refused"),
+            line("END,48,please reconnect"),
+        ];
+        let second = vec![line(F6_CONOK), line(SERVER_END)];
+
+        let outcome = drive(
+            websocket(),
+            options(),
+            vec![first, second],
+            vec![SessionCommand::SendMessage {
+                message: Box::new(OutgoingMessage::numbered("BUY 100", NonZeroU32::MIN)),
+            }],
+        )
+        .await;
+
+        let reported = messages(&outcome);
+        assert_eq!(reported.len(), 1, "exactly one report: {reported:?}");
+        assert!(matches!(
+            reported.first().map(|(_, _, _, result)| result),
+            Some(MessageResult::Refused { cause }) if cause.code == 65
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_late_message_response_from_replaced_session_is_ignored() {
+        // Session 1 sends msg (reqId 1), gets `REQOK,1` -> replaced (emits
+        // `Uncertain`). On session 2, a late `REQERR,1,65,late` arrives.
+        // It must not emit a duplicate `Refused` message outcome.
+        let first = vec![
+            line(F1_CONOK),
+            Step::AwaitControls(1),
+            line("REQOK,1"),
+            line("END,48,please reconnect"),
+        ];
+        let second = vec![
+            line(F6_CONOK),
+            line("REQERR,1,65,late response"),
+            line(SERVER_END),
+        ];
+
+        let outcome = drive(
+            websocket(),
+            options(),
+            vec![first, second],
+            vec![SessionCommand::SendMessage {
+                message: Box::new(OutgoingMessage::numbered("BUY 100", NonZeroU32::MIN)),
+            }],
+        )
+        .await;
+
+        let reported = messages(&outcome);
+        assert_eq!(
+            reported.len(),
+            1,
+            "late REQERR must not duplicate outcome: {reported:?}"
+        );
+        assert!(matches!(
+            reported.first().map(|(_, _, _, result)| result),
+            Some(MessageResult::Uncertain { .. })
+        ));
+    }
+
+    // -- Issue #22: rejected activation does not mark registry active --------
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rejected_subcmd_does_not_mark_subscription_active() {
+        // Subscription is `MERGE`, but server sends `SUBCMD` (mode mismatch)
+        // followed by a `U` line. The registry must NOT treat the subscription
+        // as active, and `U` must fail with `NotActivated`.
+        let script = vec![
+            line(F1_CONOK),
+            Step::AwaitControls(1),
+            line("REQOK,1"),
+            line("SUBCMD,1,1,3,1,2"),
+            line("U,1,1,a|b|c"),
+            line(SERVER_END),
+        ];
+
+        let outcome = drive(
+            websocket(),
+            options(),
+            vec![script],
+            vec![SessionCommand::Subscribe {
+                key: SubscriptionKey(1),
+                spec: Box::new(spec()),
+            }],
+        )
+        .await;
+
+        let sub_errors: Vec<&SubscriptionError> = outcome
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Subscription { outcome, .. } => outcome.as_ref().as_ref().err(),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            sub_errors.len(),
+            2,
+            "expected ModeMismatch then NotActivated: {sub_errors:?}"
+        );
+        assert!(matches!(
+            sub_errors.first(),
+            Some(SubscriptionError::ModeMismatch { tag: "SUBCMD", .. })
+        ));
+        assert!(matches!(
+            sub_errors.get(1),
+            Some(SubscriptionError::NotActivated { tag: "U" })
+        ));
     }
 }

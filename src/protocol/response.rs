@@ -496,7 +496,7 @@ pub(crate) enum Bandwidth {
 
 /// The sequence a message was sent in, as echoed by `MSGDONE` / `MSGFAIL`
 /// [`docs/spec/04-notifications.md` §4.1].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MessageSequence {
     /// The send request named no sequence; the server echoes the literal `*`.
     Unspecified,

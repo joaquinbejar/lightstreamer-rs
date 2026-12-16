@@ -248,10 +248,16 @@ pub enum SubscriptionEvent {
 
     /// A notification for this subscription could not be interpreted.
     ///
-    /// Never fatal and never silent: the stream keeps running, and the item
-    /// state it refers to is whatever the last decodable update left. Seeing
-    /// this repeatedly means this client and the server disagree about the
-    /// subscription's shape, which is worth reporting as a bug.
+    /// Never fatal and never silent: the stream keeps running, and independent
+    /// items continue flowing normally. For the affected item, however, field
+    /// continuity is marked lost defensively because the server may have
+    /// advanced its baseline on the undecodable update: subsequent delta
+    /// updates (unchanged-field markers or `^T`/`^P` diffs) for that item are
+    /// rejected as [`Undecodable`](Self::Undecodable) until either a complete
+    /// replacement update (explicitly carrying every field) or a resubscribe
+    /// restores the baseline [`docs/spec/04-notifications.md` §2.2, §2.3].
+    /// Seeing this repeatedly means this client and the server disagree about
+    /// the subscription's shape, which is worth reporting as a bug.
     Undecodable {
         /// What went wrong, in terms a bug report can use.
         detail: String,

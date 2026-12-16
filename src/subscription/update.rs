@@ -86,6 +86,10 @@ impl FieldSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ItemState {
     fields: Vec<FieldSlot>,
+    /// Set when an undecodable update invalidates this item's baseline so that
+    /// subsequent unchanged tokens and diffs cannot silently combine stale
+    /// values with new ones [`docs/spec/04-notifications.md` §2.2, §2.3].
+    baseline_lost: bool,
 }
 
 impl ItemState {
@@ -98,7 +102,22 @@ impl ItemState {
     pub(crate) fn new(field_count: usize) -> Self {
         Self {
             fields: vec![FieldSlot::Unset; field_count],
+            baseline_lost: false,
         }
+    }
+
+    /// Invalidates every field's baseline after an undecodable update.
+    ///
+    /// Once a `U` line fails to decode, the server may have already advanced
+    /// its own baseline for this item. Leaving the old field values in place
+    /// would allow a later unchanged token (`""`, `^N`) or diff (`^T`, `^P`) to
+    /// present stale values as current. Clearing every slot back to
+    /// [`FieldSlot::Unset`] requires either a complete replacement update (all
+    /// fields explicitly provided) or a resubscribe before deltas are accepted
+    /// again [`docs/spec/04-notifications.md` §2.2, §2.3].
+    pub(crate) fn invalidate_baseline(&mut self) {
+        self.fields.fill(FieldSlot::Unset);
+        self.baseline_lost = true;
     }
 
     /// The number of fields in the schema this state was built for.
@@ -143,14 +162,22 @@ impl ItemState {
         )
     }
 
-    /// The error an unchanged token that touches a never-set field reports.
+    /// The error an unchanged token that touches a never-set or invalidated
+    /// field reports.
     #[cold]
     #[inline(never)]
-    fn no_baseline_error(token: &str, index: usize) -> ProtocolError {
-        field_value_error(format!(
-            "{token} leaves field {index} unchanged, but no update has ever set it; §2.3 states \
-             this never happens on the first update of a subscription"
-        ))
+    fn no_baseline_error(&self, token: &str, index: usize) -> ProtocolError {
+        if self.baseline_lost {
+            field_value_error(format!(
+                "{token} leaves field {index} unchanged, but continuity for this item was lost \
+                 after an undecodable update; a complete replacement or resubscribe is required"
+            ))
+        } else {
+            field_value_error(format!(
+                "{token} leaves field {index} unchanged, but no update has ever set it; §2.3 \
+                 states this never happens on the first update of a subscription"
+            ))
+        }
     }
 
     /// Applies the raw, still-undecoded third argument of a `U` notification.
@@ -194,7 +221,7 @@ impl ItemState {
             // unchanged.
             if token.is_empty() {
                 if !self.has_baseline(pointer) {
-                    return Err(Self::no_baseline_error("an empty token", pointer));
+                    return Err(self.no_baseline_error("an empty token", pointer));
                 }
                 // Cannot overflow: `pointer < field_count <= usize::MAX`.
                 pointer += 1;
@@ -261,10 +288,7 @@ impl ItemState {
                     // update of a subscription" to the whole `^` case, so every
                     // field the run covers must already have a value.
                     if let Some(index) = (pointer..end).find(|index| !self.has_baseline(*index)) {
-                        return Err(Self::no_baseline_error(
-                            &format!("the run `^{rest}`"),
-                            index,
-                        ));
+                        return Err(self.no_baseline_error(&format!("the run `^{rest}`"), index));
                     }
                     pointer = end;
                     continue;
@@ -307,10 +331,19 @@ impl ItemState {
                             )));
                         }
                         Some(FieldSlot::Unset) | None => {
-                            return Err(field_value_error(format!(
-                                "`^{marker}` diff applies to field {pointer}, which has never \
-                                 been set"
-                            )));
+                            let reason = if self.baseline_lost {
+                                format!(
+                                    "`^{marker}` diff applies to field {pointer}, whose baseline \
+                                     was invalidated after an undecodable update; a complete \
+                                     replacement or resubscribe is required"
+                                )
+                            } else {
+                                format!(
+                                    "`^{marker}` diff applies to field {pointer}, which has never \
+                                     been set"
+                                )
+                            };
+                            return Err(field_value_error(reason));
                         }
                     };
 
@@ -371,6 +404,7 @@ impl ItemState {
                 *target = slot;
             }
         }
+        self.baseline_lost = false;
 
         Ok(UpdateOutcome { changed })
     }
