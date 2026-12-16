@@ -27,6 +27,7 @@
 //! export IG_PASSWORD=…
 //! export IG_ENV=demo           # or `live`; defaults to demo
 //! export IG_EPICS=CS.D.GBPUSD.CFD.IP,IX.D.FTSE.CFD.IP      # optional
+//! export IG_SHOW_ACCOUNT_VALUES=1                          # optional; print raw ACCOUNT field values
 //!
 //! cargo run --example ig_stream
 //! ```
