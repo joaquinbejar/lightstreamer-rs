@@ -55,11 +55,14 @@ human review from a clean checkout before tagging and publishing.
       private layer or third-party transport/parser type leaks through
       `src/lib.rs`, `#![forbid(unsafe_code)]` holds, and library paths remain
       free of `.unwrap()`, `.expect()`, and unchecked indexing.
-- [ ] **Transport support matches documentation and ADR-0002.** WebSocket,
-      HTTP streaming, and HTTP long polling
-      (`docs/adr/0002-all-three-transports-in-1-0-0.md`) all pass their
-      automated test suites, and any transport-specific limitations are
-      documented accurately in `README.md` and `docs/README.md`.
+- [ ] **Transport support matches documentation and ADR-0002.** Verify a
+      passing result for **session creation, rebind, recovery, liveness
+      timeout, and resubscription** on **each** of WebSocket, HTTP streaming,
+      and HTTP long polling (`docs/adr/0002-all-three-transports-in-1-0-0.md`)
+      — checking each existing per-transport suite alone can miss an entire
+      scenario on one transport — and confirm any remaining transport-specific
+      limitations or coverage gaps are documented accurately in `README.md` and
+      `docs/README.md`.
 - [ ] **Every runtime dependency has a recorded justification.** For each
       runtime dependency in `Cargo.toml`, confirm its purpose, enabled
       features, MSRV impact (`rust-version`), and MIT-compatible licence.
