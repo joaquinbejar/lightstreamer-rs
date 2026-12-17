@@ -8062,6 +8062,24 @@ mod tests {
         }
     }
 
+    /// Builds `F8_STREAM` for the given transport profile.
+    ///
+    /// `PROBE` and `SYNC` are excluded from polling connections by
+    /// [`docs/spec/02-session-lifecycle.md` §7.2]. Neither counts toward the
+    /// data-notification progressive, so the recovery position remains 15.
+    fn f8_stream_for(properties: TransportProperties) -> Vec<Step> {
+        let mut steps = subscribed_transcript(F8_STREAM);
+        if properties.is_polling {
+            steps.retain(|step| {
+                !matches!(
+                    step,
+                    Step::Line(raw) if raw == "PROBE" || raw.starts_with("SYNC,")
+                )
+            });
+        }
+        steps
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_adr0002_matrix_recovery_exact_gap_and_dedup_across_all_three_transports() {
         // Every transport must recover from `LS_recovery_from` across all three
@@ -8069,7 +8087,7 @@ mod tests {
         // suppression [`docs/spec/02-session-lifecycle.md` §5.3, §10 F8].
         for (name, properties) in ALL_TRANSPORTS {
             // 1. Exact recovery: requested 15, server resumes at 15.
-            let mut exact_first = subscribed_transcript(F8_STREAM);
+            let mut exact_first = f8_stream_for(properties);
             exact_first.push(Step::Fail("connection reset"));
             let exact_second = vec![line(F8_CONOK), line("PROG,15"), line(SERVER_END)];
             let exact = drive(
@@ -8098,7 +8116,7 @@ mod tests {
             );
 
             // 2. Gap recovery: requested 15, server resumes at 20 (5 missed).
-            let mut gap_first = subscribed_transcript(F8_STREAM);
+            let mut gap_first = f8_stream_for(properties);
             gap_first.push(Step::Fail("connection reset"));
             let gap_second = vec![line(F8_CONOK), line("PROG,20"), line(SERVER_END)];
             let gap = drive(
@@ -8118,16 +8136,17 @@ mod tests {
                 "{name}: expected gap recovery outcome"
             );
 
-            // 3. Duplicate suppression: requested 15, server replays from 12
-            // (3 duplicates skipped, 4th delivered at progressive 16).
-            let mut dedup_first = subscribed_transcript(F8_STREAM);
+            // 3. Duplicate suppression: requested 15, server replays progressives
+            // 13..=15 from F8 (3 duplicates skipped) followed by a fresh update
+            // at progressive 16 [`docs/spec/02-session-lifecycle.md` §10 F8].
+            let mut dedup_first = f8_stream_for(properties);
             dedup_first.push(Step::Fail("connection reset"));
             let dedup_second = vec![
                 line(F8_CONOK),
                 line("PROG,12"),
-                line("U,1,1,||14.5"),
-                line("U,1,1,|15:55:13|14.64"),
                 line("U,1,1,|15:55:14|"),
+                line("U,1,1,||14.74"),
+                line("U,1,1,||14.66"),
                 line("U,1,1,|15:55:15|15.00"),
                 line(SERVER_END),
             ];
@@ -8147,26 +8166,46 @@ mod tests {
                 }],
                 "{name}: replay behind requested progressive must report 3 duplicates"
             );
-            let progressives: Vec<u64> = dedup
+
+            // Collect every subscription event emitted *after* `Recovered`:
+            // progressives 13..=15 must be completely suppressed, and exactly
+            // one successfully decoded update must arrive at progressive 16
+            // with price `"15.00"`.
+            let post_recovery_subs: Vec<(Option<u64>, &SubscriptionOutcome)> = dedup
                 .events
                 .iter()
+                .skip_while(|event| !matches!(event, SessionEvent::Recovered(_)))
+                .skip(1)
                 .filter_map(|event| match event {
                     SessionEvent::Subscription {
-                        progressive: Some(p),
+                        progressive,
+                        outcome,
                         ..
-                    } => Some(*p),
+                    } => Some((*progressive, outcome.as_ref())),
                     _ => None,
                 })
                 .collect();
             assert_eq!(
-                progressives.last().copied(),
+                post_recovery_subs.len(),
+                1,
+                "{name}: expected exactly 1 post-recovery subscription event (no leaked duplicates), got {post_recovery_subs:?}"
+            );
+            let &(progressive, outcome) = post_recovery_subs
+                .first()
+                .expect("one post-recovery subscription event");
+            assert_eq!(
+                progressive,
                 Some(16),
                 "{name}: post-dedup update must arrive at progressive 16"
             );
+            let update = match outcome {
+                Ok(SubscriptionEvent::Update(update)) => update,
+                other => panic!("{name}: expected decoded Update at progressive 16, got {other:?}"),
+            };
             assert_eq!(
-                progressives.iter().filter(|&&p| p == 15).count(),
-                1,
-                "{name}: duplicate updates must be suppressed"
+                update.field(3),
+                Some(crate::subscription::item_update::FieldValue::Text("15.00")),
+                "{name}: post-dedup update must decode price 15.00"
             );
         }
     }
@@ -8212,11 +8251,61 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_adr0002_matrix_reverse_heartbeat_across_all_three_transports() {
+        // Streaming transports (`websocket` and `http_streaming`) must send a
+        // reverse heartbeat carrying `LS_session` before `inactivity_millis`
+        // expires; HTTP long polling does not allow `inactivity_millis` and
+        // must send no heartbeat [`docs/spec/02-session-lifecycle.md` §8.4].
+        for (name, properties) in ALL_TRANSPORTS {
+            let first = vec![line(F1_CONOK), Step::Silence];
+            let second = vec![line(F1_CONOK), line("PROG,0"), line(SERVER_END)];
+
+            let opts = if properties.is_polling {
+                options_for(properties)
+            } else {
+                options().with_connection(ConnectionMode::Streaming {
+                    inactivity_millis: Some(8000),
+                    keepalive_millis: None,
+                    send_sync: None,
+                })
+            };
+
+            let outcome = drive(properties, opts, vec![first, second], Vec::new()).await;
+
+            let expected_session = format!("LS_session={F1_SESSION}");
+            let controls = outcome.controls();
+            if properties.is_polling {
+                assert!(
+                    controls.is_empty(),
+                    "{name}: long polling must not send reverse heartbeats: {controls:?}"
+                );
+            } else {
+                assert!(
+                    controls
+                        .iter()
+                        .any(|params| params.contains(&expected_session)),
+                    "{name}: reverse heartbeat must carry {expected_session}: {controls:?}"
+                );
+            }
+            assert!(
+                matches!(
+                    outcome.unbinds().first(),
+                    Some(UnbindReason::KeepaliveExpired { .. })
+                ),
+                "{name}: inbound keepalive expiry must still fire after silence"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_adr0002_matrix_resubscription_and_snapshot_redelivery_across_all_three_transports()
      {
         // Every transport must re-issue active subscriptions on session
-        // replacement and surface snapshot redelivery visibility
-        // [`docs/spec/02-session-lifecycle.md` §6.1; ADR-0005].
+        // replacement, surface snapshot redelivery visibility, and deliver the
+        // replacement session's snapshot update (`is_snapshot() == true`)
+        // followed by a live update (`is_snapshot() == false`)
+        // [`docs/spec/02-session-lifecycle.md` §6.1;
+        // `docs/spec/04-notifications.md` §2.4; ADR-0005].
         for (name, properties) in ALL_TRANSPORTS {
             let mut with_snapshot = spec();
             with_snapshot.snapshot = Some(Snapshot::On);
@@ -8234,6 +8323,8 @@ mod tests {
                 Step::AwaitControls(2),
                 line("REQOK,2"),
                 line("SUBOK,1,1,3"),
+                line("U,1,1,Ations Europe|15:55:08|14.81"),
+                line("U,1,1,|15:55:09|14.95"),
                 line(SERVER_END),
             ];
 
@@ -8276,6 +8367,43 @@ mod tests {
             assert_eq!(
                 add_count, 2,
                 "{name}: subscription must be re-added on replacement session"
+            );
+
+            let updates: Vec<&crate::subscription::item_update::ItemUpdate> = outcome
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Subscription { outcome, .. } => match outcome.as_ref() {
+                        Ok(SubscriptionEvent::Update(update)) => Some(update),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                updates.len(),
+                2,
+                "{name}: expected snapshot update + live update after replacement"
+            );
+            let snapshot_update = updates.first().expect("snapshot update");
+            let live_update = updates.get(1).expect("live update");
+            assert!(
+                snapshot_update.is_snapshot(),
+                "{name}: first update on replacement session must be classified as snapshot"
+            );
+            assert_eq!(
+                snapshot_update.field(3),
+                Some(crate::subscription::item_update::FieldValue::Text("14.81")),
+                "{name}: snapshot update must carry initial price"
+            );
+            assert!(
+                !live_update.is_snapshot(),
+                "{name}: second update on replacement session must be classified as live"
+            );
+            assert_eq!(
+                live_update.field(3),
+                Some(crate::subscription::item_update::FieldValue::Text("14.95")),
+                "{name}: live update must carry updated price"
             );
         }
     }
