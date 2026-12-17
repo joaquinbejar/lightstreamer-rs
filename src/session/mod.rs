@@ -7947,4 +7947,336 @@ mod tests {
             .count();
         assert_eq!(add_count, 1, "replacement must not re-add the subscription");
     }
+
+    // -----------------------------------------------------------------------
+    // ADR-0002 cross-transport lifecycle test matrix
+    // (`docs/adr/0002-all-three-transports-in-1-0-0.md`)
+    // -----------------------------------------------------------------------
+
+    /// All three transport property profiles required by ADR-0002.
+    const ALL_TRANSPORTS: [(&str, TransportProperties); 3] = [
+        ("websocket", websocket()),
+        ("http_streaming", http_streaming()),
+        ("http_polling", http_polling()),
+    ];
+
+    /// Builds `SessionOptions` matched to the given transport profile.
+    fn options_for(properties: TransportProperties) -> SessionOptions {
+        if properties.is_polling {
+            options().with_connection(ConnectionMode::Polling {
+                polling_millis: 0,
+                idle_millis: Some(5_000),
+            })
+        } else {
+            options()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_adr0002_matrix_session_creation_across_all_three_transports() {
+        // Every transport must establish a session via `create_session` ->
+        // `CONOK` and surface `BindKind::Created`
+        // [`docs/spec/02-session-lifecycle.md` §2.2, T1].
+        for (name, properties) in ALL_TRANSPORTS {
+            let outcome = drive(
+                properties,
+                options_for(properties),
+                vec![vec![line(F1_CONOK), line(SERVER_END)]],
+                Vec::new(),
+            )
+            .await;
+
+            assert_eq!(
+                outcome.opens(),
+                vec![OpenRecord::Create],
+                "{name}: expected initial create_session"
+            );
+            assert_eq!(
+                outcome.bound().len(),
+                1,
+                "{name}: expected exactly one Bound event"
+            );
+            assert_eq!(
+                outcome.bound().first().map(|info| info.kind.clone()),
+                Some(BindKind::Created),
+                "{name}: expected BindKind::Created"
+            );
+            assert_eq!(
+                outcome.bound().first().map(|info| info.session_id.clone()),
+                Some(SessionId::new(F1_SESSION)),
+                "{name}: expected negotiated session id"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_adr0002_matrix_clean_rebind_across_all_three_transports() {
+        // Every transport must perform a clean rebind (`LOOP,0` ->
+        // `bind_session` without `LS_recovery_from` -> `CONOK` ->
+        // `BindKind::Rebound`) while classifying the unbind reason according to
+        // its declared `TransportProperties`
+        // [`docs/spec/02-session-lifecycle.md` §2.2, T2/T3/T4].
+        for (name, properties) in ALL_TRANSPORTS {
+            let first = vec![line(F1_CONOK), line("LOOP,0"), Step::End];
+            let second = vec![line(F1_CONOK), line(SERVER_END)];
+
+            let outcome = drive(
+                properties,
+                options_for(properties),
+                vec![first, second],
+                Vec::new(),
+            )
+            .await;
+
+            let unbind = outcome.unbinds().first().copied();
+            if properties.is_polling {
+                assert!(
+                    matches!(unbind, Some(UnbindReason::PollCycleExpired { .. })),
+                    "{name}: expected PollCycleExpired, got {unbind:?}"
+                );
+            } else if properties.ends_on_content_length {
+                assert!(
+                    matches!(unbind, Some(UnbindReason::ContentLengthReached { .. })),
+                    "{name}: expected ContentLengthReached, got {unbind:?}"
+                );
+            } else {
+                assert!(
+                    matches!(unbind, Some(UnbindReason::Looped { .. })),
+                    "{name}: expected Looped, got {unbind:?}"
+                );
+            }
+
+            assert_eq!(
+                outcome.opens().get(1),
+                Some(&OpenRecord::Bind {
+                    session: Some(F1_SESSION.to_owned()),
+                    recovery_from: None,
+                }),
+                "{name}: clean rebind must not send LS_recovery_from"
+            );
+            assert_eq!(
+                outcome.bound().get(1).map(|info| info.kind.clone()),
+                Some(BindKind::Rebound),
+                "{name}: expected BindKind::Rebound on second CONOK"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_adr0002_matrix_recovery_exact_gap_and_dedup_across_all_three_transports() {
+        // Every transport must recover from `LS_recovery_from` across all three
+        // `PROG` outcomes: exact resumption, gap reporting, and duplicate
+        // suppression [`docs/spec/02-session-lifecycle.md` §5.3, §10 F8].
+        for (name, properties) in ALL_TRANSPORTS {
+            // 1. Exact recovery: requested 15, server resumes at 15.
+            let mut exact_first = subscribed_transcript(F8_STREAM);
+            exact_first.push(Step::Fail("connection reset"));
+            let exact_second = vec![line(F8_CONOK), line("PROG,15"), line(SERVER_END)];
+            let exact = drive(
+                properties,
+                options_for(properties),
+                vec![exact_first, exact_second],
+                vec![subscribe()],
+            )
+            .await;
+            assert_eq!(
+                exact.opens().get(1),
+                Some(&OpenRecord::Bind {
+                    session: Some(F8_SESSION.to_owned()),
+                    recovery_from: Some(15),
+                }),
+                "{name}: exact recovery must request LS_recovery_from=15"
+            );
+            assert_eq!(
+                exact.recoveries(),
+                vec![RecoveryOutcome {
+                    requested: 15,
+                    resumed_at: 15,
+                    kind: RecoveryKind::Exact,
+                }],
+                "{name}: expected exact recovery outcome"
+            );
+
+            // 2. Gap recovery: requested 15, server resumes at 20 (5 missed).
+            let mut gap_first = subscribed_transcript(F8_STREAM);
+            gap_first.push(Step::Fail("connection reset"));
+            let gap_second = vec![line(F8_CONOK), line("PROG,20"), line(SERVER_END)];
+            let gap = drive(
+                properties,
+                options_for(properties),
+                vec![gap_first, gap_second],
+                vec![subscribe()],
+            )
+            .await;
+            assert_eq!(
+                gap.recoveries(),
+                vec![RecoveryOutcome {
+                    requested: 15,
+                    resumed_at: 20,
+                    kind: RecoveryKind::Gap { missing: 5 },
+                }],
+                "{name}: expected gap recovery outcome"
+            );
+
+            // 3. Duplicate suppression: requested 15, server replays from 12
+            // (3 duplicates skipped, 4th delivered at progressive 16).
+            let mut dedup_first = subscribed_transcript(F8_STREAM);
+            dedup_first.push(Step::Fail("connection reset"));
+            let dedup_second = vec![
+                line(F8_CONOK),
+                line("PROG,12"),
+                line("U,1,1,||14.5"),
+                line("U,1,1,|15:55:13|14.64"),
+                line("U,1,1,|15:55:14|"),
+                line("U,1,1,|15:55:15|15.00"),
+                line(SERVER_END),
+            ];
+            let dedup = drive(
+                properties,
+                options_for(properties),
+                vec![dedup_first, dedup_second],
+                vec![subscribe()],
+            )
+            .await;
+            assert_eq!(
+                dedup.recoveries(),
+                vec![RecoveryOutcome {
+                    requested: 15,
+                    resumed_at: 12,
+                    kind: RecoveryKind::Duplicated { count: 3 },
+                }],
+                "{name}: replay behind requested progressive must report 3 duplicates"
+            );
+            let progressives: Vec<u64> = dedup
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Subscription {
+                        progressive: Some(p),
+                        ..
+                    } => Some(*p),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                progressives.last().copied(),
+                Some(16),
+                "{name}: post-dedup update must arrive at progressive 16"
+            );
+            assert_eq!(
+                progressives.iter().filter(|&&p| p == 15).count(),
+                1,
+                "{name}: duplicate updates must be suppressed"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_adr0002_matrix_liveness_timeout_across_all_three_transports() {
+        // Every transport must detect a wedged connection when the negotiated
+        // keepalive + slack budget expires, close it, and attempt recovery
+        // [`docs/spec/02-session-lifecycle.md` §5.1, §8.1].
+        for (name, properties) in ALL_TRANSPORTS {
+            let first = vec![line(F1_CONOK), Step::Silence];
+            let second = vec![line(F1_CONOK), line("PROG,0"), line(SERVER_END)];
+
+            let outcome = drive(
+                properties,
+                options_for(properties),
+                vec![first, second],
+                Vec::new(),
+            )
+            .await;
+
+            assert_eq!(
+                outcome.unbinds(),
+                vec![&UnbindReason::KeepaliveExpired {
+                    budget: Duration::from_millis(8000)
+                }],
+                "{name}: expected KeepaliveExpired unbind"
+            );
+            assert_eq!(
+                outcome.opens().get(1),
+                Some(&OpenRecord::Bind {
+                    session: Some(F1_SESSION.to_owned()),
+                    recovery_from: Some(0),
+                }),
+                "{name}: liveness expiry must trigger recovery bind_session"
+            );
+            assert_eq!(
+                outcome.closes(),
+                2,
+                "{name}: wedged stream must be closed before reopening"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_adr0002_matrix_resubscription_and_snapshot_redelivery_across_all_three_transports()
+     {
+        // Every transport must re-issue active subscriptions on session
+        // replacement and surface snapshot redelivery visibility
+        // [`docs/spec/02-session-lifecycle.md` §6.1; ADR-0005].
+        for (name, properties) in ALL_TRANSPORTS {
+            let mut with_snapshot = spec();
+            with_snapshot.snapshot = Some(Snapshot::On);
+
+            let first = vec![
+                line(F1_CONOK),
+                Step::AwaitControls(1),
+                line("REQOK,1"),
+                line("SUBOK,1,1,3"),
+                Step::Fail("connection reset"),
+            ];
+            let second = vec![line("CONERR,20,Specified session not found"), Step::End];
+            let third = vec![
+                line(F6_CONOK),
+                Step::AwaitControls(2),
+                line("REQOK,2"),
+                line("SUBOK,1,1,3"),
+                line(SERVER_END),
+            ];
+
+            let outcome = drive(
+                properties,
+                options_for(properties),
+                vec![first, second, third],
+                vec![SessionCommand::Subscribe {
+                    key: SubscriptionKey(1),
+                    spec: Box::new(with_snapshot),
+                }],
+            )
+            .await;
+
+            assert_eq!(
+                outcome.bound().get(1).map(|info| info.kind.clone()),
+                Some(BindKind::Recreated {
+                    previous: Some(SessionId::new(F1_SESSION)),
+                }),
+                "{name}: expected BindKind::Recreated after CONERR,20"
+            );
+            let resubscribed = outcome.resubscribes();
+            let entry = resubscribed
+                .first()
+                .and_then(|entries| entries.first())
+                .expect("one re-subscribed entry");
+            assert!(
+                entry.snapshot_requested,
+                "{name}: snapshot_requested must be preserved on resubscribe"
+            );
+            assert!(
+                entry.previously_active,
+                "{name}: previously_active must be true on resubscribe"
+            );
+            let add_count = outcome
+                .controls()
+                .iter()
+                .filter(|params| params.contains("LS_op=add"))
+                .count();
+            assert_eq!(
+                add_count, 2,
+                "{name}: subscription must be re-added on replacement session"
+            );
+        }
+    }
 }

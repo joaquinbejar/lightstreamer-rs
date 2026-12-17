@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added
+
+- Cross-transport session lifecycle test matrix (`ADR-0002`) exercising session
+  creation, clean rebind, recovery (exact, gap, duplicate suppression),
+  liveness timeout, and resubscription with snapshot redelivery across
+  WebSocket, HTTP streaming, and HTTP long polling.
+
 ## 1.1.0 — 2026-12-17
 
 ### Added
