@@ -1086,7 +1086,7 @@ pub(crate) enum SessionCommand {
 ///
 /// Uses a `compare_exchange_weak` loop instead of `AtomicU64::fetch_update`
 /// so it compiles cleanly without deprecation warnings on newer toolchains
-/// while remaining compatible with the declared MSRV (Rust 1.88).
+/// while remaining compatible with the declared MSRV (Rust 1.99).
 pub(crate) fn allocate_monotonic_id(counter: &AtomicU64) -> Option<u64> {
     let mut current = counter.load(Ordering::Relaxed);
     loop {
