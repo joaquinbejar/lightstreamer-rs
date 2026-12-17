@@ -1,6 +1,6 @@
 [package]
 name = "lightstreamer-rs"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 # The MSRV is exercised by `make msrv` and the CI MSRV job.
 rust-version = "1.99"
