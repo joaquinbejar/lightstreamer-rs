@@ -1468,6 +1468,11 @@ struct RegistryEntry {
     /// a failed `delete` dispatch must never restore the subscription into
     /// the desired set for future replacement sessions.
     consumer_dropped: bool,
+    /// Whether an `LS_op=delete` for a dropped subscription never reached the
+    /// server (`DispatchOutcome::NotSent`, or no bound session at the time)
+    /// and must be retried on the next bind of the same session so the server
+    /// stops streaming updates nobody reads [`docs/spec/03-requests.md` §7].
+    delete_needs_retry: bool,
     /// Whether the server ever confirmed it, in any session. Reported on
     /// re-subscription so the caller knows what it is getting back.
     was_active: bool,
@@ -2940,6 +2945,15 @@ impl<T: Transport> SessionDriver<T> {
         // subscriptions with no binding in the current session are issued —
         // which, after a replacement, is all of them.
         self.issue_unbound_subscriptions().await;
+
+        // Conversely, on a rebind or recovery of the *same* session, any
+        // subscription whose consumer was already dropped and whose previous
+        // `LS_op=delete` never reached the server is still active on the
+        // server. Retry those deletes now so the server stops streaming
+        // updates nobody reads [`docs/spec/03-requests.md` §7].
+        if !fresh {
+            self.retry_pending_deletes().await;
+        }
     }
 
     /// Retires every control request issued by a session that has been
@@ -3591,6 +3605,7 @@ impl<T: Transport> SessionDriver<T> {
                         state: SubscriptionState::Pending,
                         removing: false,
                         consumer_dropped: false,
+                        delete_needs_retry: false,
                         was_active: false,
                         manager,
                     },
@@ -3831,8 +3846,14 @@ impl<T: Transport> SessionDriver<T> {
             return;
         };
         entry.state = SubscriptionState::Removing;
+        entry.delete_needs_retry = false;
 
         let Some(session) = self.session.clone() else {
+            if let Some(entry) = self.registry.entries.get_mut(&key)
+                && entry.consumer_dropped
+            {
+                entry.delete_needs_retry = true;
+            }
             return;
         };
         let Some(request_id) = self.next_request_id() else {
@@ -3871,16 +3892,20 @@ impl<T: Transport> SessionDriver<T> {
             // subscription to the desired set when the caller still holds the
             // `Updates` stream; if the consumer was already dropped, keep
             // `removing = true` so a replacement session never re-adds a
-            // subscription with no consumer.
-            if let Some(entry) = self.registry.entries.get_mut(&key)
-                && !entry.consumer_dropped
-            {
-                entry.removing = false;
-                entry.state = if entry.was_active {
-                    SubscriptionState::Active
+            // subscription with no consumer, and schedule a retry on the next
+            // bind of the current session so the server stops streaming
+            // updates nobody reads [`docs/spec/03-requests.md` §7].
+            if let Some(entry) = self.registry.entries.get_mut(&key) {
+                if !entry.consumer_dropped {
+                    entry.removing = false;
+                    entry.state = if entry.was_active {
+                        SubscriptionState::Active
+                    } else {
+                        SubscriptionState::Pending
+                    };
                 } else {
-                    SubscriptionState::Pending
-                };
+                    entry.delete_needs_retry = true;
+                }
             }
         }
     }
@@ -3929,6 +3954,22 @@ impl<T: Transport> SessionDriver<T> {
     // -----------------------------------------------------------------------
     // Subscriptions
     // -----------------------------------------------------------------------
+
+    /// Retries `LS_op=delete` for subscriptions whose consumer was already
+    /// dropped and whose previous delete never reached the server
+    /// [`docs/spec/03-requests.md` §7].
+    async fn retry_pending_deletes(&mut self) {
+        let keys: Vec<SubscriptionKey> = self
+            .registry
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.delete_needs_retry && entry.removing && entry.wire.is_some())
+            .map(|(key, _)| *key)
+            .collect();
+        for key in keys {
+            self.unsubscribe(key, true).await;
+        }
+    }
 
     /// Issues every subscription that has no binding in the current session.
     ///
@@ -4416,8 +4457,9 @@ mod tests {
         properties: TransportProperties,
         scripts: VecDeque<Vec<Step>>,
         current: VecDeque<Step>,
-        /// Fail `LS_op=delete` control requests with `TransportError::Send`.
-        fail_deletes: bool,
+        /// How many `LS_op=delete` control requests fail with
+        /// `TransportError::Send`.
+        delete_failures: usize,
         /// How many of the next `send_control` calls fail with `SendUncertain`.
         uncertain_control_failures: usize,
         /// How many of the next `send_control` calls fail. Models a control
@@ -4440,7 +4482,7 @@ mod tests {
                 properties,
                 scripts: scripts.into(),
                 current: VecDeque::new(),
-                fail_deletes: false,
+                delete_failures: 0,
                 uncertain_control_failures: 0,
                 control_failures: 0,
                 hangs_on_open: false,
@@ -4450,7 +4492,12 @@ mod tests {
         }
 
         fn failing_deletes(mut self) -> Self {
-            self.fail_deletes = true;
+            self.delete_failures = usize::MAX;
+            self
+        }
+
+        fn failing_deletes_count(mut self, count: usize) -> Self {
+            self.delete_failures = count;
             self
         }
 
@@ -4562,7 +4609,11 @@ mod tests {
                 .expect("mock log poisoned")
                 .controls
                 .push(request);
-            if self.fail_deletes && is_delete {
+            if self.delete_failures > 0
+                && is_delete
+                && let Some(remaining) = self.delete_failures.checked_sub(1)
+            {
+                self.delete_failures = remaining;
                 return Err(TransportError::Send {
                     name,
                     reason: "delete control connection refused".to_owned(),
@@ -7763,6 +7814,76 @@ mod tests {
         assert_eq!(
             add_count, 1,
             "replacement must not re-add a subscription whose Updates stream was dropped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_dropped_updates_retries_failed_delete_on_next_bind() {
+        // Subscribe on S1, activate, then drop `Updates` (`consumer_dropped:
+        // true`) whose first `LS_op=delete` fails before sending (`NotSent`).
+        // On a subsequent clean rebind of the *same* session (`LOOP,0` ->
+        // `CONOK` with S1), the driver MUST retry `LS_op=delete` so the server
+        // stops streaming updates nobody reads [`docs/spec/03-requests.md` §7].
+        let first = vec![
+            line(F1_CONOK),
+            Step::AwaitControls(1),
+            line("REQOK,1"),
+            line("SUBOK,1,1,3"),
+            Step::AwaitControls(2),
+            line("LOOP,0"),
+        ];
+        let second = vec![
+            line(F1_CONOK),
+            Step::AwaitControls(3),
+            line("REQOK,3"),
+            line("UNSUB,1"),
+            line(SERVER_END),
+        ];
+
+        let transport =
+            MockTransport::new(websocket(), vec![first, second]).failing_deletes_count(1);
+        let log = Arc::clone(&transport.log);
+        let (driver, handle, mut events) = connect(transport, options()).expect("valid options");
+        let task = tokio::spawn(driver.run());
+
+        handle
+            .subscribe_with_key(SubscriptionKey(1), spec())
+            .await
+            .expect("subscribe queued");
+        handle
+            .unsubscribe_dropped(SubscriptionKey(1))
+            .await
+            .expect("unsubscribe_dropped queued");
+
+        let mut unsubs = Vec::new();
+        while let Some(event) = events.recv().await {
+            if let SessionEvent::Subscription {
+                progressive,
+                key,
+                outcome,
+            } = event
+                && matches!(outcome.as_ref(), Ok(SubscriptionEvent::Unsubscribed))
+            {
+                unsubs.push((progressive, key));
+            }
+        }
+        let _ = task.await;
+
+        let controls = log.lock().expect("mock log").control_parameters();
+        let add_count = controls.iter().filter(|p| p.contains("LS_op=add")).count();
+        let delete_count = controls
+            .iter()
+            .filter(|p| p.contains("LS_op=delete"))
+            .count();
+        assert_eq!(add_count, 1, "rebind must not re-add the subscription");
+        assert_eq!(
+            delete_count, 2,
+            "rebind of the same session must retry the failed delete"
+        );
+        assert_eq!(
+            unsubs,
+            vec![(Some(2), SubscriptionKey(1))],
+            "server UNSUB from the retried delete must finish cleanup"
         );
     }
 
