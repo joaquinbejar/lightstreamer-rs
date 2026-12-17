@@ -7076,14 +7076,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_rejected_subcmd_does_not_mark_subscription_active() {
         // Subscription is `MERGE`, but server sends `SUBCMD` (mode mismatch)
-        // followed by a `U` line. The registry must NOT treat the subscription
-        // as active, and `U` must fail with `NotActivated`.
+        // followed by a `U` line before honouring the automatic `LS_op=delete`
+        // with `UNSUB,1`. The registry must NOT treat the subscription as
+        // active (`U` fails with `NotActivated`), must send exactly one
+        // `LS_op=delete`, and `UNSUB,1` must end the stream.
         let script = vec![
             line(F1_CONOK),
             Step::AwaitControls(1),
             line("REQOK,1"),
             line("SUBCMD,1,1,3,1,2"),
+            Step::AwaitControls(2),
             line("U,1,1,a|b|c"),
+            line("REQOK,2"),
+            line("UNSUB,1"),
             line(SERVER_END),
         ];
 
@@ -7120,5 +7125,31 @@ mod tests {
             sub_errors.get(1),
             Some(SubscriptionError::NotActivated { tag: "U" })
         ));
+
+        let delete_count = outcome
+            .controls()
+            .iter()
+            .filter(|params| params.contains("LS_op=delete"))
+            .count();
+        assert_eq!(
+            delete_count, 1,
+            "rejected SUBCMD must trigger exactly one cleanup LS_op=delete"
+        );
+
+        let unsubscribed_count = outcome
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Subscription { outcome, .. }
+                        if matches!(outcome.as_ref().as_ref(), Ok(SubscriptionEvent::Unsubscribed))
+                )
+            })
+            .count();
+        assert_eq!(
+            unsubscribed_count, 1,
+            "UNSUB after cleanup delete must terminate the subscription stream"
+        );
     }
 }
