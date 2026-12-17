@@ -392,16 +392,32 @@ impl Router {
             // the next bind, so ending the stream here would lose a
             // subscription that is still coming — the opposite of what the
             // report is for. Non-terminal, and the registration stays.
-            (
-                SubscriptionOperation::Subscribe,
-                ControlOutcome::NotSent { reason } | ControlOutcome::Uncertain { reason },
-            ) => {
+            (SubscriptionOperation::Subscribe, ControlOutcome::NotSent { reason }) => {
                 tracing::warn!(
                     key = key.get(),
                     reason,
-                    "subscription request could not be confirmed; it will be retried at the next bind"
+                    "subscription request never reached the server; it will be retried at the next bind"
                 );
                 self.notify(key, SubscriptionEvent::Deferred { reason })
+                    .await;
+            }
+
+            // The `add` may already have reached the server (for example, the
+            // HTTP control response was lost after writing the POST). The
+            // session layer keeps the wire binding to avoid sending a duplicate
+            // `LS_op=add` on a rebind of the same session, so no automatic
+            // retry will happen until the session is replaced. Report the
+            // uncertainty on the session stream rather than promising a retry
+            // via `Deferred`; the route stays registered so a delayed `SUBOK`
+            // still activates it, and the caller may unsubscribe and subscribe
+            // again if activation does not arrive.
+            (SubscriptionOperation::Subscribe, ControlOutcome::Uncertain { reason }) => {
+                tracing::warn!(
+                    key = key.get(),
+                    reason,
+                    "subscription request outcome is uncertain; keeping binding for this session"
+                );
+                self.emit(SessionEvent::RequestOutcomeUncertain { reason })
                     .await;
             }
 

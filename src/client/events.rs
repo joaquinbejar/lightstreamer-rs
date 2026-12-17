@@ -825,6 +825,14 @@ pub enum SessionEvent {
     /// example, a write timeout, dropped response headers, or truncated HTTP
     /// control body), so whether the server processed it is unknown
     /// [`docs/spec/03-requests.md` §§12, 13; `docs/spec/01-foundations.md` §6.1].
+    ///
+    /// For a subscription `add` whose outcome is uncertain, this crate keeps
+    /// the wire binding for the current session (rather than emitting
+    /// [`SubscriptionEvent::Deferred`](crate::SubscriptionEvent::Deferred) and
+    /// retrying on the next rebind) so a delayed `SUBOK` can still activate it
+    /// without duplicating the subscription. If activation does not arrive,
+    /// the caller can call [`Client::unsubscribe`](crate::Client::unsubscribe)
+    /// and subscribe again.
     RequestOutcomeUncertain {
         /// Why the outcome could not be established.
         reason: String,
