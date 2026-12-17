@@ -1035,8 +1035,6 @@ pub(crate) enum SessionCommand {
     Shutdown,
 }
 
-/// The caller's end of the session. Cheap to clone; the driver stops when the
-/// last clone is dropped.
 /// Atomically allocates the next monotonic identifier from `counter` without
 /// wrapping, returning `None` once the counter reaches `u64::MAX`.
 ///
@@ -1054,6 +1052,8 @@ pub(crate) fn allocate_monotonic_id(counter: &AtomicU64) -> Option<u64> {
     }
 }
 
+/// The caller's end of the session. Cheap to clone; the driver stops when the
+/// last clone is dropped.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionHandle {
     commands: mpsc::Sender<SessionCommand>,
