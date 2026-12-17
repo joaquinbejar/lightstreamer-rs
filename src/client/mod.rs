@@ -1999,4 +1999,70 @@ mod tests {
             u64::MAX
         );
     }
+
+    #[tokio::test]
+    async fn test_uncertain_subscribe_emits_request_outcome_uncertain_not_deferred() {
+        let mut harness = harness(8);
+        let id = SubscriptionId::new(harness.client, a_key().await);
+        let (events_tx, mut updates_rx) = mpsc::channel(8);
+        assert!(
+            harness
+                .commands
+                .send(RouterCommand::Register {
+                    id,
+                    events: events_tx,
+                })
+                .is_ok()
+        );
+
+        assert!(
+            harness
+                .session_tx
+                .send(WireEvent::ControlResponse {
+                    request_id: None,
+                    target: crate::session::ControlTarget::Subscription {
+                        key: id.key(),
+                        operation: crate::session::SubscriptionOperation::Subscribe,
+                    },
+                    outcome: crate::session::ControlOutcome::Uncertain {
+                        reason: "response dropped after POST".to_owned(),
+                    },
+                })
+                .await
+                .is_ok()
+        );
+
+        let session_event =
+            tokio::time::timeout(Duration::from_secs(5), harness.session_events.next())
+                .await
+                .expect("session event arrives")
+                .expect("session stream still open");
+        assert!(
+            matches!(session_event, SessionEvent::RequestOutcomeUncertain { .. }),
+            "expected RequestOutcomeUncertain, got {session_event:?}"
+        );
+        // Must NOT promise a retry via `SubscriptionEvent::Deferred`.
+        assert!(updates_rx.try_recv().is_err());
+
+        // The route remains registered so a delayed `SUBOK` still activates it.
+        assert!(
+            harness
+                .session_tx
+                .send(data(
+                    id,
+                    WireSubscriptionEvent::Activated {
+                        item_count: 1,
+                        field_count: 2,
+                        command_fields: None,
+                    },
+                ))
+                .await
+                .is_ok()
+        );
+        let sub_event = tokio::time::timeout(Duration::from_secs(5), updates_rx.recv())
+            .await
+            .expect("activated event arrives")
+            .expect("updates stream still open");
+        assert!(matches!(sub_event, SubscriptionEvent::Activated { .. }));
+    }
 }
