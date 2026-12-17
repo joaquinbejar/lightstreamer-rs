@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+## 1.1.1 — 2026-12-17
+
 ### Added
 
 - Cross-transport session lifecycle test matrix (`ADR-0002`) exercising session
