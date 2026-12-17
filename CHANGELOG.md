@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+## 1.1.0 — 2026-12-17
+
 ### Added
 
 - `MAX_CHANNEL_CAPACITY` and `ConfigError::ChannelCapacityTooLarge`.
@@ -20,6 +22,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Raised MSRV (`rust-version`) from Rust 1.88 to Rust 1.99, updated `tokio` to
+  `1.54`, and updated optional `json-patch` to `6.0`.
 - `ClientConfigBuilder::build` now rejects `update_capacity` and
   `session_event_capacity` values above `MAX_CHANNEL_CAPACITY` (`65_536`) with
   `ConfigError::ChannelCapacityTooLarge`.
